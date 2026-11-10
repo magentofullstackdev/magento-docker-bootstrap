@@ -195,42 +195,49 @@ pick_subnet() {
 # Docker image is frozen at 8.1.34 (PHP 8.1 is EOL) and n98-magerun2 10.x
 # needs PHP 8.2+, so the php-fpm Dockerfile pins n98 9.5.1 on PHP 8.1.
 declare -A MAGENTO_VERSIONS=(
-    [2.4.6]="php=8.1 8.2|recommended=8.2|mariadb=10.11|opensearch=2.19.6 3.0.0 3.9.0|opensearch_recommended=2.19.6|composer=2|redis=7.0|valkey=8.1|valkey_recommended=8.1|varnish=8"
-    [2.4.7]="php=8.2 8.3|recommended=8.3|mariadb=10.11 11.8|opensearch=2.19.6 3.0.0 3.9.0|opensearch_recommended=2.19.6|composer=2|redis=7.2|valkey=8.1|valkey_recommended=8.1|varnish=8"
-    [2.4.8]="php=8.3 8.4|recommended=8.4|mariadb=11.4 11.8|mysql=8.4|opensearch=2.19.6 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=8"
+    [2.4.6]="php=8.1 8.2|recommended=8.2|mariadb=10.11|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=2.19.7|composer=2|redis=7.0|valkey=8.1|valkey_recommended=8.1|varnish=8"
+    [2.4.7]="php=8.2 8.3|recommended=8.3|mariadb=10.11 11.8|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=2.19.7|composer=2|redis=7.2|valkey=8.1|valkey_recommended=8.1|varnish=8"
+    [2.4.8]="php=8.3 8.4|recommended=8.4|mariadb=11.4 11.8|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=8"
     [2.4.9]="php=8.4 8.5|recommended=8.5|mariadb=11.8 12.3|mysql=8.4|opensearch=3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|valkey=9|valkey_recommended=9|varnish=8"
 )
 
 # MageOS is API-compatible with Magento Open Source - same matrix shape.
 # MageOS versions track Magento upstream:
-#   - 3.x (3.0.0 .. 3.5.0, May-Sep 2026) is the rebuild of Magento 2.4.9.
+#   - 4.x (4.0.0, 30 Oct 2026) is a MageOS-only feature major on the same
+#     Magento 2.4.9 base as 3.6.0 (Mago AI assistant, SEO/AEO/FAQ modules,
+#     passkey login, product feeds, all off by default). Upstream states
+#     "no infrastructure changes": PHP 8.3-8.5, same ext-* list, same DB /
+#     search / cache / Varnish requirements as 3.x, so it shares the spec.
+#   - 3.x (3.0.0 .. 3.6.0, May-Oct 2026) is the rebuild of Magento 2.4.9.
 #     3.1.0+ fold in Adobe's monthly isolated patches; 3.5.0 carries the
-#     APSB26-146 hotfix. The certified stack did not change between 3.0.0
-#     and 3.5.0, so every 3.x key shares one spec.
+#     APSB26-146 hotfix, 3.6.0 the APSB26-153 one. The certified stack did
+#     not change across 3.x, so every 3.x key shares one spec.
 #   - 2.3.0 is the final 2.x release (Magento 2.4.8-p5); the 2.2.x line
 #     tracks 2.4.8-p4, and 2.1 / 2.0 track 2.4.8-p3.
-# MageOS patches only the latest branch, so everything below 3.5.0 is
-# upstream-unsupported; the rows stay for projects pinned to them.
+# MageOS patches only the latest branch: with 4.0.0 the whole 3.x line
+# reached end of life. The older rows stay for projects pinned to them.
 # The compatibility matrix below mirrors the official MageOS one at
-# https://mage-os.org/get-started/system-requirements/ (3.x: PHP 8.3-8.5
-# with upstream CI on 8.4, MariaDB 11.4+ with 12.3 recommended, MySQL 8.4,
-# OpenSearch 2/3 with 3 recommended, Valkey 8 recommended with Redis 7.2+
-# still allowed, Varnish 7.7, Composer 2.10.2). Varnish stays 7.7 across
-# MageOS (upstream has not certified 8). The 2.x rows keep PHP 8.3-8.4 (8.2
-# dropped from the MageOS docs in May 2026) and MySQL 8.4 only.
+# https://mage-os.org/get-started/system-requirements/ (3.x / 4.x: PHP
+# 8.3-8.5 with upstream CI on 8.4, MariaDB 11.4+ with 12.3 recommended,
+# MySQL 8.4, OpenSearch 2/3 with 3 recommended, Valkey 8 recommended with
+# Redis 7.2+ still allowed, Varnish 7.7, Composer 2.10.2). Varnish stays
+# 7.7 across MageOS (upstream has not certified 8). The 2.x rows keep PHP
+# 8.3-8.4 (8.2 dropped from the MageOS docs in May 2026) and MySQL 8.4 only.
 declare -A MAGEOS_VERSIONS=(
-    [3.5.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.6 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.4.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.6 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.3.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.6 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.2.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.6 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.1.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.6 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.0.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.6 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [2.3.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.6 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [2.2.2]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.6 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [2.2.1]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.6 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [2.2.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.6 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [2.1.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4|mysql=8.4|opensearch=2.19.6|opensearch_recommended=2.19.6|composer=2|redis=7.4|valkey=8.0|valkey_recommended=8.0|varnish=7.6"
-    [2.0.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4|mysql=8.4|opensearch=2.19.6|opensearch_recommended=2.19.6|composer=2|redis=7.4|valkey=8.0|valkey_recommended=8.0|varnish=7.6"
+    [4.0.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.6.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.5.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.4.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.3.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.2.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.1.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.0.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [2.3.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.7 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [2.2.2]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.7 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [2.2.1]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.7 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [2.2.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.7 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [2.1.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4|mysql=8.4|opensearch=2.19.7|opensearch_recommended=2.19.7|composer=2|redis=7.4|valkey=8.0|valkey_recommended=8.0|varnish=7.6"
+    [2.0.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4|mysql=8.4|opensearch=2.19.7|opensearch_recommended=2.19.7|composer=2|redis=7.4|valkey=8.0|valkey_recommended=8.0|varnish=7.6"
 )
 
 # Helper: parse "k1=v1|k2=v2" into associative array `OUT`

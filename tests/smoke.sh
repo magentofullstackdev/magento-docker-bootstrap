@@ -225,7 +225,7 @@ print('services:', sorted(d['services'].keys()))
 }
 
 # ---- run all fixtures ----------------------------------------------------
-for fixture in minimal full-stack mageos mageos-3 magento-249 valkey; do
+for fixture in minimal full-stack mageos mageos-3 mageos-4 magento-249 valkey; do
     run_scenario "$fixture" || true
 done
 

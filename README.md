@@ -18,7 +18,7 @@ This stack runs **any flavor of Magento 2 that shares the same codebase**: Magen
 
 A few practical notes:
 
-- **Magento Open Source / MageOS** — works out of the box, no credentials required (use the MageOS repository for the credential-free path). MageOS publishes its own compatibility matrix at [mage-os.org/get-started/system-requirements/](https://mage-os.org/get-started/system-requirements/); the entries under `MAGEOS_VERSIONS` in `dockerimages/bin/init.sh` track it (MageOS 3.x ≡ Magento 2.4.9, with 3.5.0 the current release; 2.3.0 ≡ 2.4.8-p5 and is the final 2.x; 2.2.x ≡ 2.4.8-p4; 2.0 / 2.1 ≡ 2.4.8-p3).
+- **Magento Open Source / MageOS** — works out of the box, no credentials required (use the MageOS repository for the credential-free path). MageOS publishes its own compatibility matrix at [mage-os.org/get-started/system-requirements/](https://mage-os.org/get-started/system-requirements/); the entries under `MAGEOS_VERSIONS` in `dockerimages/bin/init.sh` track it (MageOS 4.x and 3.x ≡ Magento 2.4.9, with 4.0.0 the current release and the only patched one; 2.3.0 ≡ 2.4.8-p5 and is the final 2.x; 2.2.x ≡ 2.4.8-p4; 2.0 / 2.1 ≡ 2.4.8-p3).
 - **Adobe Commerce on-premise** — works the same, you just need your Marketplace access keys when running `composer create-project` from `repo.magento.com`.
 - **Adobe Commerce Cloud** — the application code runs identically. What this stack does **not** do is simulate the Cloud-specific deployment lifecycle (`ece-tools`, `magento-cloud-patches`, post-deploy hooks). For day-to-day development on Cloud projects — writing modules, running tests, debugging — this stack is fine. For testing actual Cloud deployments, use Adobe's official `magento-cloud-docker`.
 
@@ -259,7 +259,7 @@ Run `make presets` for the live list. Currently:
 | `magento-latest`  | Magento 2.4.9 + PHP 8.5 + MariaDB 12.3 + OpenSearch 3.9 + Valkey 9 + Varnish 8 |
 | `magento-current` | Magento 2.4.8 + PHP 8.4 + MariaDB 11.8 + OpenSearch 3.9 + Valkey 8.1 + Varnish 8 |
 | `magento-legacy`  | Magento 2.4.6 + PHP 8.2 + MariaDB 10.11 + OpenSearch 2.19 + Redis 7.0 + Varnish 8 |
-| `mageos-latest`   | MageOS 3.5.0 (Magento 2.4.9 base) + PHP 8.4 + MariaDB 12.3 + OpenSearch 3.9 + Valkey 8.1 + Varnish 7.7 |
+| `mageos-latest`   | MageOS 4.0.0 (Magento 2.4.9 base) + PHP 8.4 + MariaDB 12.3 + OpenSearch 3.9 + Valkey 8.1 + Varnish 7.7 |
 | `mageos-legacy`   | MageOS 2.3.0 (Magento 2.4.8-p5 base) + PHP 8.4 + MariaDB 11.8 + OpenSearch 3.0 + Valkey 8.1 + Varnish 7.7 |
 
 Presets live in `dockerimages/templates/*.env` and ship without `PROJECT_NAME`, `SITE_HOST` or `USE_NODE` — those are per-project and come from the wizard (or env vars). Each one is exercised by `make test` against the compatibility matrix, so a matrix change without a corresponding preset bump fails CI.
@@ -336,12 +336,13 @@ The initializer enforces these combinations (extend the maps at the top of `dock
 | Magento 2.4.7 (p10) | 8.2, 8.3 (8.3) | MariaDB 10.11/11.8 | 2.19, 3.0, 3.9 | Valkey 8.1, Redis 7.2 (legacy) | 8 |
 | Magento 2.4.8 (p5) | 8.3, 8.4 (8.4) | MariaDB 11.4/11.8, MySQL 8.4 | 2.19, 3.0, 3.9 | Valkey 8.1, Redis 7.4 (legacy) | 8 |
 | Magento 2.4.9 | 8.4, 8.5 (8.5) | MariaDB 11.8/12.3, MySQL 8.4 | 3.0, 3.9 | Valkey 9 | 8 |
-| MageOS 3.0.0 to 3.5.0 (≡ Magento 2.4.9) | 8.3, 8.4, 8.5 (8.4) | MariaDB 11.4/11.8/12.3, MySQL 8.4 | 2.19, 3.0, 3.9 | Valkey 8.1, Redis 8.2 | 7.7 |
+| MageOS 4.0.0 (≡ Magento 2.4.9, feature major) | 8.3, 8.4, 8.5 (8.4) | MariaDB 11.4/11.8/12.3, MySQL 8.4 | 2.19, 3.0, 3.9 | Valkey 8.1, Redis 8.2 | 7.7 |
+| MageOS 3.0.0 to 3.6.0 (≡ Magento 2.4.9, EOL since 4.0.0) | 8.3, 8.4, 8.5 (8.4) | MariaDB 11.4/11.8/12.3, MySQL 8.4 | 2.19, 3.0, 3.9 | Valkey 8.1, Redis 8.2 | 7.7 |
 | MageOS 2.3.0 (≡ Magento 2.4.8-p5) | 8.3, 8.4 (8.4) | MariaDB 10.6/10.11/11.4/11.8, MySQL 8.4 | 2.19, 3.0 | Valkey 8.1, Redis 7.4 | 7.7 |
 | MageOS 2.2.x (≡ Magento 2.4.8-p4) | 8.3, 8.4 (8.4) | MariaDB 10.6/10.11/11.4/11.8, MySQL 8.4 | 2.19, 3.0 | Valkey 8.1, Redis 7.4 | 7.7 |
 | MageOS 2.0 / 2.1 (≡ Magento 2.4.8-p3) | 8.3, 8.4 (8.4) | MariaDB 10.6/10.11/11.4, MySQL 8.4 | 2.19 | Valkey 8.0, Redis 7.4 | 7.6 |
 
-Each Magento row tracks the current patch level of that release as listed on Adobe's on-prem system-requirements page (checked October 2026). Adobe no longer publishes a new `-pN` composer release between the annual May drop; security fixes arrive as monthly isolated patch zips, so the matrix keys stay the same and only the rows move. MageOS 3.x is the Magento 2.4.9 rebuild and its certified stack did not change between 3.0.0 and 3.5.0; MageOS patches only the latest branch, so 2.x and 3.0 through 3.4 are kept purely for projects pinned to them.
+Each Magento row tracks the current patch level of that release as listed on Adobe's on-prem system-requirements page (checked November 2026). Adobe no longer publishes a new `-pN` composer release between the annual May drop; security fixes arrive as monthly isolated patch zips, so the matrix keys stay the same and only the rows move. MageOS 3.x is the Magento 2.4.9 rebuild and 4.x is a MageOS-only feature major on that same base with no infrastructure changes, so both lines share one spec; MageOS patches only the latest branch, so 2.x and all of 3.x are kept purely for projects pinned to them.
 
 Cache and Varnish image tags are auto-selected by the configurator from this matrix — you don't get a prompt for them, because picking a mismatched version against a given Magento patch is the kind of subtle breakage we want to make impossible. The selected tags land in `.env` as `REDIS_VERSION` / `VALKEY_VERSION` / `VARNISH_VERSION`; override there if your project deliberately runs a different version. OpenSearch is listed by Adobe as a major version only, so each row offers the first 3.x tag and the current latest minor (3.9.0); pick the latest for new projects.
 

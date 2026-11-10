@@ -5,6 +5,48 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-11-10
+
+Adds Mage-OS 4.0.0 and 3.6.0 (both on the Magento 2.4.9 base) and tracks
+the October / November 2026 upstream state. No Magento matrix changes:
+Adobe's 2.4.6 to 2.4.9 requirements are unchanged since August.
+
+### Added
+
+- **MageOS 4.0.0** (30 Oct 2026) in `MAGEOS_VERSIONS`. A MageOS-only
+  feature major on the same Magento 2.4.9 base as 3.6.0 (Mago AI assistant,
+  SEO / AEO / FAQ modules, passkey login, product feeds, extension
+  directory, MSI overhaul, all off by default). Upstream states "no
+  infrastructure changes", so it shares the 3.x spec: PHP 8.3 / 8.4 / 8.5
+  (8.4 recommended, MageOS CI), MariaDB 11.4 / 11.8 / 12.3, MySQL 8.4,
+  OpenSearch 2.19 / 3.0 / 3.9, Valkey 8.1, Redis 8.2, Varnish 7.7. Its
+  metapackage requires n98-magerun2 10.x in `vendor/`; the baked phar is
+  10.x on every PHP from 8.2 up, so nothing changes in the image.
+- **MageOS 3.6.0** (14 Oct 2026): security release porting Adobe's October
+  isolated patch (APSB26-153). Same spec as the rest of 3.x.
+- **New fixture `tests/fixtures/mageos-4.env`** (4.0.0, PHP 8.5, MariaDB
+  12.3, OpenSearch 3.9.0, Varnish on). `mageos-3.env` moves to 3.6.0.
+
+### Changed
+
+- **`mageos-latest` preset is MageOS 4.0.0** (was 3.5.0). With 4.0.0 the
+  whole 3.x line reached end of life upstream; the 3.x rows stay in the
+  matrix for pinned projects.
+- **OpenSearch 2.19.6 -> 2.19.7** everywhere (latest 2.19.x; verified with
+  the plugin build layer).
+- README matrix / presets tables, CLAUDE.md and INSTALL.md updated for the
+  4.x line.
+
+### Notes
+
+- Adobe shipped 2.4.10-alpha1 on 13 Oct 2026 (PHP 8.5, MariaDB 12.3,
+  OpenSearch 3.7+, Valkey 9, Varnish 9, Composer 2.10.2+). Deliberately not
+  in the matrix yet: it is a pre-release, Varnish 9 is unvalidated against
+  the shipped VCL, and the MageOS mirror does not carry it.
+- No new Adobe `-pN` releases; the October fix (APSB26-153, CVSS 10 RCE)
+  shipped as isolated patch zips for 2.4.6 to 2.4.9 and is bundled in
+  MageOS 3.6.0+.
+
 ## [1.3.2] - 2026-10-14
 
 Mail fix: Magento 2.4.8+ (Symfony Mailer) could not send any email through
