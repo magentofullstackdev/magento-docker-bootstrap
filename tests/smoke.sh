@@ -142,6 +142,9 @@ else:
 # a changed VCL must recreate the varnish container on the next make up
 if 'varnish' in svc:
     assert str(svc['varnish'].get('labels', {}).get('bootstrap.vcl-checksum', '')).isdigit(), 'varnish has no VCL checksum label'
+    # varnish resolves the VCL's host names at start and exits if one is missing
+    assert {'php-fpm', 'web'} <= set(svc['varnish']['depends_on']), 'varnish must start after php-fpm and web'
+    assert 'varnish' not in svc['web'].get('depends_on', []), 'web must not wait for varnish (cycle)'
 assert ('rabbitmq' in svc) == (env.get('USE_RABBITMQ') == 'yes'), 'rabbitmq service does not follow USE_RABBITMQ'
 if 'rabbitmq' in svc:
     assert 'rabbitmq' in svc['php-fpm']['depends_on'] and svc['php-fpm']['environment']['USE_RABBITMQ'] == 'yes'

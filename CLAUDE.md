@@ -52,7 +52,8 @@ Diagnose in this order:
 7. If the user is *changing* the domain (not just first setup): `make setdomain DOMAIN=newname.local` rewrites `.env` and re-renders `compose.yaml`; `make up` applies it (no rebuild, DB kept, certificate re-issued), then `make sethostip`. Magento's base URLs are theirs to change.
 8. `localhost:8080` / `:8025` / `:3300` do not answer but the site does: `PUBLISH_PORTS=no` in `.env` (the default for new Linux setups). The services answer on their container IPs; `make up` prints them. See "Port is already allocated" below.
 9. Home page is a bare nginx `404 Not Found` right after `make install`, with Varnish enabled: an old checkout whose VCL cached nginx's own 404 from before the code was there. Fix: update the checkout, `docker compose restart varnish`.
-10. Browser certificate warning: expected with the self-signed certificate. `make cert` (needs mkcert on the host) replaces it with a trusted one. Never suggest disabling certificate checks.
+10. `make up` fails with `container ...-varnish-1 exited (2)`, or a 502 with the varnish container stopped: an old checkout where Varnish started next to `web` instead of after it, and sometimes loaded its VCL before the name `web` resolved. `make up` again usually works; the fix is to update the checkout and `make rebuild-config`. In `render-compose.sh` varnish must keep `web` in `depends_on`, and `web` must never depend on varnish.
+11. Browser certificate warning: expected with the self-signed certificate. `make cert` (needs mkcert on the host) replaces it with a trusted one. Never suggest disabling certificate checks.
 
 ### "Port is already allocated" / "I want two projects running"
 

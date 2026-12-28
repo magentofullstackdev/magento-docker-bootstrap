@@ -436,6 +436,12 @@ fi
 # see a mounted file change. The checksum label changes with the file, so
 # the `make up` after a `make rebuild-config` recreates the container and
 # a new VCL takes effect without a manual restart.
+#
+# It also resolves every host name in the VCL (backend "web", the purge ACL)
+# while loading it, and exits with code 2 if one is missing. Docker's DNS
+# knows a service only once its container is started, so varnish must start
+# after web, not next to it. nginx looks varnish up per request, so there is
+# no cycle.
 if [[ "$USE_VARNISH" == "yes" ]]; then
 VCL_SUM="$(cksum < "${REPO_ROOT}/dockerimages/config/varnish/default.vcl" | cut -d' ' -f1)"
 cat <<EOF
@@ -446,6 +452,7 @@ cat <<EOF
       bootstrap.vcl-checksum: "${VCL_SUM}"
     depends_on:
       - php-fpm
+      - web
     volumes:
       - ./dockerimages/config/varnish/default.vcl:/etc/varnish/default.vcl
     command: "-p default_keep=36000 -p default_ttl=36000 -p default_grace=36000 -f /etc/varnish/default.vcl -s malloc,1G"

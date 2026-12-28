@@ -174,6 +174,13 @@ and an optional RabbitMQ.
   default, which a dev database has no use for; `server.cnf` now turns it
   off (`skip-log-bin`). Imports of dumps with triggers or functions are
   fixed the same way. MariaDB never had the problem.
+- **Varnish could exit at start (code 2, "VCL compilation failed").** It
+  resolves the VCL's host names while loading the file, and it was
+  started next to the web container instead of after it: when Varnish won
+  that race, the name `web` did not exist yet. Before, the result was a
+  silently dead Varnish and a 502; with the new start that waits, it is a
+  failed `make up` (it failed the full smoke test in CI once). Varnish now
+  starts after `web`.
 - **Varnish kept nginx's own 404 for ten hours.** Opening the site before
   the code was in `httpdocs/` cached nginx's "404 Not Found" (no cache
   headers, so `default_ttl` applied), and the store stayed hidden behind
