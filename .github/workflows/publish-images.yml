@@ -1,0 +1,85 @@
+name: publish-images
+
+# Builds the php-fpm "base" stage (PHP, extensions, Composer, n98: everything
+# that does not depend on the host) for every PHP version of the matrix, on
+# amd64 and arm64, and pushes it to Docker Hub. A project with
+# PREBUILT_IMAGES=yes starts from these images and only builds the small
+# host-specific layer locally, in seconds instead of minutes.
+#
+# Triggers:
+#   - weekly, so PHP patch releases, Debian updates and new Composer / n98
+#     releases reach every user without a change in this repository;
+#   - a change to the image definition on main;
+#   - manually from the Actions tab.
+#
+# Nothing is cached between runs on purpose: each run is a full rebuild on
+# top of the current upstream images.
+#
+# The build itself is Docker's own reusable workflow (docker/github-builder):
+# one native runner per platform, a merged multi-platform manifest, SBOM and
+# signed SLSA provenance. The image is checked before it can be pushed by
+# the self-test at the end of the "base" stage in the Dockerfile, run in
+# strict mode here (STRICT_EXTENSIONS=1): a missing extension fails the build.
+#
+# One-time setup, in Settings -> Secrets and variables -> Actions:
+#   variable DOCKERHUB_USERNAME    Docker Hub user that owns the access token
+#   secret   DOCKERHUB_TOKEN       Docker Hub access token (read + write)
+#   variable DOCKERHUB_NAMESPACE   optional, the organisation to push to when
+#                                  it is not the user name
+# Until DOCKERHUB_USERNAME exists the job is skipped, so a fork or a fresh
+# copy of this repository never fails here.
+
+on:
+  schedule:
+    - cron: '23 3 * * 1'   # Mondays, 03:23 UTC
+  push:
+    branches: [main]
+    paths:
+      - 'dockerimages/config/php-fpm/Dockerfile'
+      - '.github/workflows/publish-images.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Never run two publishes at once: the floating tags must end up pointing at
+# the newest build, not at whichever run finished last.
+concurrency:
+  group: publish-images
+  cancel-in-progress: false
+
+jobs:
+  php-fpm:
+    name: php-fpm ${{ matrix.php }}
+    if: vars.DOCKERHUB_USERNAME != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        php: ['8.1', '8.2', '8.3', '8.4', '8.5']
+    uses: docker/github-builder/.github/workflows/build.yml@d05aa2abdc70e01efba93e917b2f135d31e5151e # v1.22.0
+    permissions:
+      contents: read    # fetch the repository content
+      id-token: write   # sign the attestations with the GitHub OIDC token
+    with:
+      output: image
+      push: true
+      context: dockerimages/config/php-fpm
+      target: base
+      platforms: linux/amd64,linux/arm64
+      sbom: true
+      build-args: |
+        PHP_VERSION=${{ matrix.php }}
+        STRICT_EXTENSIONS=1
+      meta-images: ${{ vars.DOCKERHUB_NAMESPACE || vars.DOCKERHUB_USERNAME }}/magento-php-fpm
+      # <php> floats with every publish; <php>-<date> never moves, for
+      # projects that want to pin a known-good build.
+      meta-tags: |
+        type=raw,value=${{ matrix.php }}
+        type=raw,value=${{ matrix.php }}-{{date 'YYYYMMDD'}}
+      meta-flavor: |
+        latest=false
+    secrets:
+      registry-auths: |
+        - registry: docker.io
+          username: ${{ vars.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}

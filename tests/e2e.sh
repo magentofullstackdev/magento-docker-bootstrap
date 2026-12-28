@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+# =====================================================================
+# End-to-end test: a real store, from `make configure` to a storefront
+# that answers, on a throwaway copy of this checkout.
+#
+#   tests/e2e.sh [preset|answers-file] [repository-url] [keep]
+#   make test-e2e [PRESET=mageos-latest] [REPO=https://mirror.mage-os.org/] [KEEP=1]
+#
+# What runs: configure, up, create-project, install, then checks on the
+# storefront, admin, REST, GraphQL, search, cache, sessions, mail, Varnish
+# and RabbitMQ (when the stack has them), the bin/ wrappers and the
+# database snapshots. Needs Docker and network access and takes 10-20
+# minutes, most of it Composer.
+#
+# The copy lives in a temporary folder and is its own Compose project
+# (bootstrap-e2e), so your .env, httpdocs/ and database are never touched.
+# On Linux it publishes nothing on the host and runs next to a project that
+# is up. On macOS / Windows it publishes the usual ports: stop other
+# projects first.
+#
+# Magento presets download from repo.magento.com, which needs Marketplace
+# keys. Without keys, pass the Mage-OS mirror as the repository:
+#   make test-e2e PRESET=magento-latest REPO=https://mirror.mage-os.org/
+#
+# Settings that are not wizard questions come from the environment:
+#   USE_RABBITMQ=yes make test-e2e
+# E2E_PROJECT changes the Compose project name (default bootstrap-e2e), for
+# a second run next to one that is still going.
+#
+# Exit code: 0 when every check passes, 1 otherwise.
+# =====================================================================
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+CONFIG="${1:-mageos-latest}"
+REPOSITORY="${2:-}"
+KEEP="${3:-}"
+PROJECT="${E2E_PROJECT:-bootstrap-e2e}"
+HOST="${PROJECT}.local"
+
+PASSED=0
+FAILED=0
+pass() { printf '✓ %s\n' "$*"; PASSED=$((PASSED + 1)); }
+fail() { printf '✗ %s\n' "$*"; FAILED=$((FAILED + 1)); }
+info() { printf '  %s\n' "$*"; }
+step() { printf '\n=== %s (%s) ===\n' "$*" "$(date +%H:%M:%S)"; }
+
+command -v docker >/dev/null 2>&1 || { echo "✗ docker is required"; exit 1; }
+command -v curl   >/dev/null 2>&1 || { echo "✗ curl is required"; exit 1; }
+
+W="$(mktemp -d "${TMPDIR:-/tmp}/${PROJECT}.XXXXXX")"
+LOG="$W/e2e.log"
+dc()    { (cd "$W" && docker compose "$@"); }
+mk()    { (cd "$W" && make --no-print-directory "$@"); }
+php_x() { dc exec -T -u www-data php-fpm bash -c "cd /var/www/html && $1"; }
+
+teardown() {
+    if [[ -n "$KEEP" ]]; then
+        printf '\nKEEP is set: the stack stays up in %s\n' "$W"
+        printf '  remove it with: (cd %s && docker compose down -v) && rm -rf %s\n' "$W" "$W"
+        return
+    fi
+    step "teardown"
+    if [[ "$FAILED" -gt 0 ]]; then
+        cp "$LOG" "${TMPDIR:-/tmp}/${PROJECT}-failed.log" 2>/dev/null \
+            && info "full log kept in ${TMPDIR:-/tmp}/${PROJECT}-failed.log"
+    fi
+    if [[ -f "$W/compose.yaml" ]]; then
+        dc down -v --remove-orphans >>"$LOG" 2>&1 || true
+        docker image ls --format '{{.Repository}}:{{.Tag}}' \
+            | grep -E "^${PROJECT}-(php-fpm|web|nodejs|opensearch):" \
+            | xargs -r docker image rm >>"$LOG" 2>&1 || true
+    fi
+    rm -rf "$W"
+}
+abort() {
+    fail "$*"
+    info "last lines of the log:"
+    tail -n 25 "$LOG" | sed 's/^/    /'
+    teardown
+    printf '\npassed: %d   failed: %d\n' "$PASSED" "$FAILED"
+    exit 1
+}
+
+# ---------------------------------------------------------------- copy
+step "throwaway copy in $W"
+# A stack left behind by an interrupted run uses the same project name.
+docker compose -p "$PROJECT" down -v --remove-orphans >/dev/null 2>&1 || true
+tar -C "$REPO_ROOT" \
+    --exclude=./.git --exclude=./.env --exclude=./compose.yaml --exclude=./Makefile.local \
+    --exclude='./httpdocs/*' --exclude='./db_dumps/*' \
+    --exclude='./dockerimages/config/nginx/certs/*' \
+    --exclude='./dockerimages/config/nginx/conf.d/default.conf' \
+    -cf - . | tar -C "$W" -xf -
+mkdir -p "$W/httpdocs" "$W/db_dumps" "$W/dockerimages/config/nginx/certs"
+touch "$W/httpdocs/.gitkeep"
+
+# ------------------------------------------------------------ configure
+step "make configure ($CONFIG)"
+if [[ -f "$CONFIG" ]]; then
+    # An answers file: only the project name and domain are replaced.
+    sed -e "s/^PROJECT_NAME=.*/PROJECT_NAME=${PROJECT}/" -e "s/^SITE_HOST=.*/SITE_HOST=${HOST}/" "$CONFIG" > "$W/e2e-answers.env"
+    mk configure FILE="$W/e2e-answers.env" >"$LOG" 2>&1 || abort "configure"
+else
+    mk configure PRESET="$CONFIG" PROJECT_NAME="$PROJECT" DOMAIN="$HOST" USE_NODE=no >"$LOG" 2>&1 || abort "configure"
+fi
+pass "configure"
+set -a
+# shellcheck disable=SC1091
+. "$W/.env"
+set +a
+info "$FLAVOUR $MAGENTO_VERSION / PHP $PHP_VERSION / $DB_ENGINE $DB_VERSION / OpenSearch $OPENSEARCH_VERSION / $CACHE_ENGINE / varnish=$USE_VARNISH rabbitmq=${USE_RABBITMQ:-no} ports=${PUBLISH_PORTS:-yes}"
+
+if [[ "${PUBLISH_PORTS:-yes}" == "no" ]]; then
+    WEB_ADDR="10.10.${DOCKER_SUBNET_BASE}.4"
+    MAIL_URL="http://10.10.${DOCKER_SUBNET_BASE}.8:8025"
+else
+    WEB_ADDR="127.0.0.1"
+    MAIL_URL="http://localhost:8025"
+fi
+CURL=(curl -sk --max-time 180 --resolve "${HOST}:443:${WEB_ADDR}")
+code()  { "${CURL[@]}" -o /dev/null -w '%{http_code}' "$@"; }
+mails() { curl -s --max-time 10 "${MAIL_URL}/api/v1/messages" | grep -oE '"total":[0-9]+' | head -n1 | cut -d: -f2; }
+
+# ------------------------------------------------------------------- up
+step "make up"
+t0=$(date +%s)
+mk up >>"$LOG" 2>&1 || { dc ps; abort "make up"; }
+pass "make up: every service healthy after $(( $(date +%s) - t0 ))s"
+info "php:      $(php_x 'php -v | head -n1')"
+info "composer: $(php_x 'composer --version 2>/dev/null | head -n1')"
+info "www-data: $(dc exec -T php-fpm id www-data)  (host $(id -u):$(id -g))"
+plugins="$(dc exec -T php-fpm curl -fsS http://opensearch:9200/_cat/plugins | awk '{print $2}' | sort | tr '\n' ' ')"
+if [[ "$plugins" == *analysis-icu* && "$plugins" == *analysis-phonetic* ]]; then
+    pass "OpenSearch has the analysis-icu and analysis-phonetic plugins"
+else
+    fail "OpenSearch plugins missing: $plugins"
+fi
+if "${CURL[@]}" -o /dev/null "https://${HOST}/" 2>>"$LOG"; then
+    pass "nginx answers on https://${HOST}/ (${WEB_ADDR})"
+else
+    fail "nginx does not answer on ${WEB_ADDR}:443"
+fi
+
+# -------------------------------------------------------- create-project
+step "make create-project"
+t0=$(date +%s)
+if [[ -n "$REPOSITORY" ]]; then
+    mk create-project REPO="$REPOSITORY" >>"$LOG" 2>&1 || abort "create-project"
+else
+    mk create-project >>"$LOG" 2>&1 || abort "create-project"
+fi
+pass "create-project: $(php_x 'bin/magento --version 2>/dev/null | head -n1') ($(( $(date +%s) - t0 ))s)"
+info "advisory exemptions: $(php_x 'composer config policy.advisories.ignore 2>/dev/null' | tr -d '\n' | cut -c1-300)"
+if php_x 'composer update --dry-run --no-interaction --no-progress >/tmp/update-dry.log 2>&1'; then
+    pass "composer update resolves with advisory blocking on"
+else
+    fail "composer update is blocked: $(php_x 'tail -n3 /tmp/update-dry.log' | tr '\n' ' ' | cut -c1-200)"
+fi
+owner="$(stat -c '%u:%g' "$W/httpdocs/composer.json" 2>/dev/null || stat -f '%u:%g' "$W/httpdocs/composer.json")"
+if [[ "$owner" == "$(id -u):$(id -g)" ]]; then
+    pass "files in httpdocs/ belong to the host user ($owner)"
+else
+    fail "httpdocs/composer.json is owned by $owner, not $(id -u):$(id -g)"
+fi
+
+# ---------------------------------------------------------------- install
+step "make install"
+t0=$(date +%s)
+mk install >>"$LOG" 2>&1 || abort "make install"
+pass "make install ($(( $(date +%s) - t0 ))s)"
+
+# ----------------------------------------------------------------- checks
+step "storefront, admin, APIs"
+t0=$(date +%s)
+c="$(code "https://${HOST}/health_check.php")"
+if [[ "$c" == 200 ]]; then
+    pass "health_check.php 200, $(( $(date +%s) - t0 ))s after make install returned"
+else
+    fail "health_check.php -> $c"
+fi
+# The first hit compiles and generates static content in developer mode.
+c="$(code -L "https://${HOST}/")";      if [[ "$c" == 200 ]]; then pass "storefront home 200"; else fail "storefront home -> $c"; fi
+c="$(code -L "https://${HOST}/admin")"; if [[ "$c" == 200 ]]; then pass "admin login page 200"; else fail "admin -> $c"; fi
+c="$(code "https://${HOST}/rest/V1/directory/countries")"
+if [[ "$c" == 200 ]]; then pass "REST /V1/directory/countries 200"; else fail "REST -> $c"; fi
+g="$("${CURL[@]}" -H 'Content-Type: application/json' -d '{"query":"{ storeConfig { store_code base_currency_code } }"}' "https://${HOST}/graphql")"
+if [[ "$g" == *'"store_code"'* ]]; then pass "GraphQL storeConfig"; else fail "GraphQL -> ${g:0:200}"; fi
+
+step "indexers and search"
+if php_x 'bin/magento indexer:reindex' >>"$LOG" 2>&1; then pass "indexer:reindex"; else fail "indexer:reindex"; fi
+idx="$(dc exec -T php-fpm curl -fsS 'http://opensearch:9200/_cat/indices?h=index' | tr '\n' ' ')"
+if [[ "$idx" == *magento2* ]]; then pass "OpenSearch holds the catalog indices"; else fail "no Magento index in OpenSearch: $idx"; fi
+c="$(code "https://${HOST}/catalogsearch/result/?q=bag")"
+if [[ "$c" == 200 ]]; then pass "catalog search page 200"; else fail "catalog search -> $c"; fi
+
+step "cache and sessions"
+if php_x 'bin/magento cache:flush' >>"$LOG" 2>&1; then pass "cache:flush"; else fail "cache:flush"; fi
+code -L "https://${HOST}/" >/dev/null
+code "https://${HOST}/customer/account/login/" -c "$W/cookies.txt" >/dev/null
+ks="$(dc exec -T redis sh -c '(valkey-cli info keyspace 2>/dev/null || redis-cli info keyspace)' | tr -d '\r' | grep '^db' | tr '\n' ' ')"
+if [[ "$ks" == *db0:* ]]; then pass "cache keys in the cache service (db0)"; else fail "no cache keys in db0 ($ks)"; fi
+if [[ "$ks" == *db2:* ]]; then pass "sessions in the cache service (db2)"; else fail "no session keys in db2 ($ks)"; fi
+
+step "mail"
+m0="$(mails)"
+r="$("${CURL[@]}" -H 'Content-Type: application/json' \
+    -d '{"customer":{"email":"e2e@example.com","firstname":"E2E","lastname":"Test"},"password":"Compat-Test-2026!"}' \
+    "https://${HOST}/rest/V1/customers")"
+if [[ "$r" == *'"id"'* ]]; then pass "customer created over REST"; else fail "customer create -> ${r:0:300}"; fi
+sleep 3
+m1="$(mails)"
+if [[ "${m1:-0}" -gt "${m0:-0}" ]]; then
+    pass "the welcome mail reached Mailpit (${m0:-0} -> ${m1:-0} messages)"
+else
+    fail "no mail in Mailpit after the customer was created (${m0:-?} -> ${m1:-?})"
+fi
+php_x "php -r 'exit(mail(\"plain@example.com\", \"e2e plain mail\", \"body\") ? 0 : 1);'" >>"$LOG" 2>&1
+sleep 2
+m2="$(mails)"
+if [[ "${m2:-0}" -gt "${m1:-0}" ]]; then pass "PHP mail() reached Mailpit"; else fail "PHP mail() did not reach Mailpit"; fi
+
+if [[ "$USE_VARNISH" == "yes" ]]; then
+    step "Varnish"
+    hdr() { "${CURL[@]}" -D - -o /dev/null "https://${HOST}/" | tr -d '\r' | grep -iE '^(x-varnish|x-magento-cache-debug):' | tr '\n' ' '; }
+    if php_x 'bin/magento config:set system/full_page_cache/caching_application 2 >/dev/null
+              bin/magento setup:config:set --http-cache-hosts=varnish -n >/dev/null
+              bin/magento cache:flush >/dev/null'; then
+        pass "Magento switched to the Varnish page cache"
+    else
+        fail "could not switch Magento to Varnish"
+    fi
+    hdr >/dev/null
+    h="$(hdr)"
+    if grep -qiE 'x-magento-cache-debug: *HIT|x-varnish: *[0-9]+ +[0-9]+' <<<"$h"; then pass "Varnish serves a cache hit"; else fail "no Varnish hit on the second request ($h)"; fi
+    php_x 'bin/magento cache:flush full_page >/dev/null'
+    h="$(hdr)"
+    if grep -qiE 'x-magento-cache-debug: *MISS' <<<"$h" || ! grep -qiE 'x-varnish: *[0-9]+ +[0-9]+' <<<"$h"; then
+        pass "cache:flush purges Varnish"
+    else
+        fail "Varnish still serves the old page after the flush ($h)"
+    fi
+fi
+
+if [[ "${USE_RABBITMQ:-no}" == "yes" ]]; then
+    step "RabbitMQ"
+    amqp="$(php_x "php -r '\$e = include \"app/etc/env.php\"; echo \$e[\"queue\"][\"amqp\"][\"host\"] ?? \"-\";'")"
+    if [[ "$amqp" == "rabbitmq" ]]; then pass "Magento is configured for RabbitMQ"; else fail "env.php queue host is '$amqp'"; fi
+    queues="$(dc exec -T rabbitmq rabbitmqctl -q list_queues name 2>/dev/null | grep -c . || true)"
+    if [[ "${queues:-0}" -gt 0 ]]; then pass "Magento declared its queues in RabbitMQ ($queues)"; else fail "no queues in RabbitMQ"; fi
+fi
+
+step "host wrappers"
+v="$("$W/bin/magento" --version 2>>"$LOG")"
+if [[ "$v" == *CLI* ]]; then pass "bin/magento: $v"; else fail "bin/magento -> $v"; fi
+d="$(cd "$W/httpdocs/app/etc" && "$W/bin/_container" pwd 2>>"$LOG")"
+if [[ "$d" == "/var/www/html/app/etc" ]]; then pass "the wrappers follow the host folder ($d)"; else fail "wrapper workdir -> $d"; fi
+if "$W/bin/composer" --version >>"$LOG" 2>&1 && "$W/bin/n98" --version >>"$LOG" 2>&1; then
+    pass "bin/composer and bin/n98"
+else
+    fail "bin/composer or bin/n98"
+fi
+
+step "database snapshots"
+marker() { php_x "n98-magerun2.phar db:query \"SELECT COUNT(*) AS n FROM core_config_data WHERE path = 'e2e/marker'\"" 2>>"$LOG" | tr -dc '0-9'; }
+if mk snapshot NAME=e2e >>"$LOG" 2>&1 && compgen -G "$W/db_dumps/snapshots/*-e2e.sql.gz" >/dev/null; then
+    pass "make snapshot"
+else
+    fail "make snapshot"
+fi
+php_x "n98-magerun2.phar db:query \"INSERT INTO core_config_data (scope, scope_id, path, value) VALUES ('default', 0, 'e2e/marker', '1')\"" >>"$LOG" 2>&1
+before="$(marker)"
+if mk snapshot-restore NAME=latest >>"$LOG" 2>&1 && [[ "$before" == "1" && "$(marker)" == "0" ]]; then
+    pass "make snapshot-restore brings the saved state back"
+else
+    fail "snapshot-restore (marker rows before: $before, after: $(marker))"
+fi
+c="$(code -L "https://${HOST}/")"
+if [[ "$c" == 200 ]]; then pass "storefront 200 after the restore"; else fail "storefront after the restore -> $c"; fi
+# With KEEP the stack stays up for a look around, so the kill is skipped.
+if [[ -z "$KEEP" ]]; then
+    if mk kill >>"$LOG" 2>&1 && compgen -G "$W/db_dumps/snapshots/auto/*-before-kill.sql.gz" >/dev/null; then
+        pass "make kill saved the database first"
+    else
+        fail "make kill left no automatic snapshot"
+    fi
+fi
+
+teardown
+printf '\npassed: %d   failed: %d\n' "$PASSED" "$FAILED"
+[[ "$FAILED" -eq 0 ]]

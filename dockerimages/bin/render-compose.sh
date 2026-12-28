@@ -32,7 +32,54 @@ N98_VERSION="${N98_VERSION:-auto}"
 # .env files predate these keys: default to 1000:1000, the historic value.
 HOST_UID="${HOST_UID:-1000}"
 HOST_GID="${HOST_GID:-1000}"
-export CACHE_ENGINE REDIS_VERSION VALKEY_VERSION VARNISH_VERSION N98_VERSION HOST_UID HOST_GID
+# Composer image tag for the php-fpm build (composer:TAG). "2" follows the
+# latest 2.x release, which is where Composer ships its security fixes.
+COMPOSER_VERSION="${COMPOSER_VERSION:-2}"
+# Optional RabbitMQ service (message queues). Off unless .env asks for it.
+USE_RABBITMQ="${USE_RABBITMQ:-no}"
+RABBITMQ_VERSION="${RABBITMQ_VERSION:-4.3}"
+# Host ports. A .env from before this key keeps publishing them, as it
+# always did; `make configure` picks "no" on Linux for new setups. "no" only
+# works where the host can reach container IPs, which rules out Docker
+# Desktop (macOS, Windows).
+PUBLISH_PORTS="${PUBLISH_PORTS:-yes}"
+if [[ "$PUBLISH_PORTS" == "no" && "${HOST_OS:-}" != "linux" ]]; then
+    echo "!  PUBLISH_PORTS=no ignored: container IPs are reachable from the host on Linux only" >&2
+    PUBLISH_PORTS="yes"
+fi
+export CACHE_ENGINE REDIS_VERSION VALKEY_VERSION VARNISH_VERSION N98_VERSION COMPOSER_VERSION HOST_UID HOST_GID
+export USE_RABBITMQ RABBITMQ_VERSION PUBLISH_PORTS
+
+# ---------------------------------------------------------------------
+# php-fpm base image: local build or published image
+# ---------------------------------------------------------------------
+# The php-fpm Dockerfile has two stages. "base" is everything that does not
+# depend on the host (PHP, extensions, Composer, n98) and takes minutes to
+# build; the final stage adds the helper scripts and the host UID/GID
+# remap and takes seconds. BASE_IMAGE selects where the final stage starts:
+#   base                   -> the local "base" stage (full local build)
+#   <repository>:<php>     -> the published base image (PREBUILT_IMAGES=yes)
+# The published image carries the default Composer / n98 selection, so a
+# pinned COMPOSER_VERSION or N98_VERSION always falls back to a local build.
+#
+# Repository the bootstrap publishes its php-fpm base images to (tag = PHP
+# version). Empty until the first images are published; PREBUILT_PHP_IMAGE
+# in .env overrides it (own registry, fork).
+DEFAULT_PREBUILT_PHP_IMAGE=""
+PREBUILT_IMAGES="${PREBUILT_IMAGES:-no}"
+PREBUILT_PHP_IMAGE="${PREBUILT_PHP_IMAGE:-$DEFAULT_PREBUILT_PHP_IMAGE}"
+PHP_BASE_IMAGE="base"
+if [[ "$PREBUILT_IMAGES" == "yes" ]]; then
+    if [[ "$COMPOSER_VERSION" != "2" || "$N98_VERSION" != "auto" ]]; then
+        echo "!  PREBUILT_IMAGES=yes ignored: COMPOSER_VERSION / N98_VERSION is pinned, php-fpm will build locally" >&2
+    elif [[ -z "$PREBUILT_PHP_IMAGE" ]]; then
+        echo "✗ PREBUILT_IMAGES=yes but no image repository is set - add PREBUILT_PHP_IMAGE=<repository> to .env or use PREBUILT_IMAGES=no" >&2
+        exit 1
+    else
+        PHP_BASE_IMAGE="${PREBUILT_PHP_IMAGE}:${PHP_VERSION}"
+    fi
+fi
+export PHP_BASE_IMAGE
 
 # Container IP plan (linux only). On mac we use service-name DNS.
 # All IPs are 10.10.<DOCKER_SUBNET_BASE>.<last-octet>; only the last octet
@@ -46,34 +93,71 @@ export WEB_IP="10.10.${DOCKER_SUBNET_BASE}.4"
 export PHP_IP="10.10.${DOCKER_SUBNET_BASE}.5"
 export OPENSEARCH_IP="10.10.${DOCKER_SUBNET_BASE}.6"
 export NODE_IP="10.10.${DOCKER_SUBNET_BASE}.7"
-export MAILHOG_IP="10.10.${DOCKER_SUBNET_BASE}.8"
+export MAIL_IP="10.10.${DOCKER_SUBNET_BASE}.8"
 export PMA_IP="10.10.${DOCKER_SUBNET_BASE}.9"
 export VARNISH_IP="10.10.${DOCKER_SUBNET_BASE}.10"
+export RABBITMQ_IP="10.10.${DOCKER_SUBNET_BASE}.11"
 
-# DB image + healthcheck differ between MariaDB and MySQL
+# DB image + healthcheck differ between MariaDB and MySQL (MariaDB 11+
+# ships only the mariadb-* client names).
 if [[ "$DB_ENGINE" == "mariadb" ]]; then
     export DB_IMAGE="mariadb:${DB_VERSION}"
     export DB_VOLUME_MOUNT="./dockerimages/config/database:/etc/mysql/mariadb.conf.d/"
+    export DB_ADMIN="mariadb-admin"
 else
     export DB_IMAGE="mysql:${DB_VERSION}"
     export DB_VOLUME_MOUNT="./dockerimages/config/database:/etc/mysql/conf.d/"
+    export DB_ADMIN="mysqladmin"
 fi
 
-# Network block: Linux gets static IPs; Mac/other gets plain network reference.
-render_network() {
-    local service="$1"; local ip_var="$2"
-    if [[ "$HOST_OS" == "linux" ]]; then
-        cat <<EOF
-    networks:
-      ${PROJECT_NAME}-network:
-        ipv4_address: ${!ip_var}
+# Healthchecks. `make up` / `make start` wait for them (--wait), so the
+# stack is usable the moment the command returns. Docker runs the first
+# check one interval after the container starts, hence the short interval;
+# the retries leave room for a slow first start (new data directory,
+# OpenSearch on a busy machine) before a service counts as failed.
+render_healthcheck() {
+    local test="$1" retries="${2:-60}" start_period="${3:-}"
+    cat <<EOF
+    healthcheck:
+      test: ${test}
+      interval: 5s
+      timeout: 5s
+      retries: ${retries}
 EOF
-    else
-        cat <<EOF
-    networks:
-      - ${PROJECT_NAME}-network
-EOF
+    if [[ -n "$start_period" ]]; then
+        echo "      start_period: ${start_period}"
     fi
+}
+
+# Network block: Linux gets static IPs; Mac/other gets plain network reference.
+# An optional third argument adds a second DNS name for the service.
+render_network() {
+    local ip_var="$2" alias="${3:-}"
+    echo "    networks:"
+    if [[ "$HOST_OS" != "linux" && -z "$alias" ]]; then
+        echo "      - ${PROJECT_NAME}-network"
+        return 0
+    fi
+    echo "      ${PROJECT_NAME}-network:"
+    if [[ "$HOST_OS" == "linux" ]]; then
+        echo "        ipv4_address: ${!ip_var}"
+    fi
+    if [[ -n "$alias" ]]; then
+        echo "        aliases:"
+        echo "          - ${alias}"
+    fi
+}
+
+# Host ports of a service. With PUBLISH_PORTS=no none are published: every
+# service is reached on its container IP instead, so several projects run
+# side by side and nothing listens on the machine's network interfaces.
+render_ports() {
+    [[ "$PUBLISH_PORTS" == "yes" ]] || return 0
+    local port
+    echo "    ports:"
+    for port in "$@"; do
+        echo "      - \"${port}\""
+    done
 }
 
 # extra_hosts: php-fpm needs to reach SITE_HOST. On Linux point at varnish/web
@@ -115,16 +199,17 @@ cat <<EOF
 # Project   : ${PROJECT_NAME}
 # Platform  : ${FLAVOUR} ${MAGENTO_VERSION}
 # PHP       : ${PHP_VERSION}        Container user ids: ${HOST_UID}:${HOST_GID}
+# php-fpm   : base ${PHP_BASE_IMAGE}        Composer: ${COMPOSER_VERSION}
 # Database  : ${DB_ENGINE}:${DB_VERSION}
 # Varnish   : ${USE_VARNISH}    Node.js: ${USE_NODE}
+# RabbitMQ  : ${USE_RABBITMQ}
 # Host OS   : ${HOST_OS}        Static IPs: $([[ "$HOST_OS" == linux ]] && echo "yes (${DOCKER_SUBNET})" || echo no)
+# Host ports: ${PUBLISH_PORTS}
 # =====================================================================
 services:
   db:
     image: ${DB_IMAGE}
     shm_size: 2gb
-    ports:
-      - "3300:3306"
     volumes:
       - '${PROJECT_NAME}-db:/var/lib/mysql'
       - '${DB_VOLUME_MOUNT}'
@@ -134,6 +219,11 @@ services:
       - MYSQL_USER=\${MYSQL_USER}
       - MYSQL_PASSWORD=\${MYSQL_PASSWORD}
 EOF
+# Over TCP on purpose: while the image initialises a new data directory its
+# temporary server listens on the socket only, so the service turns healthy
+# when the real server is up and not before.
+render_ports "3300:3306"
+render_healthcheck "['CMD-SHELL', 'MYSQL_PWD=\"\$\$MYSQL_ROOT_PASSWORD\" ${DB_ADMIN} ping -h 127.0.0.1 -uroot --silent']"
 render_network db DB_IP
 
 # Cache service. Adobe replaced Redis with Valkey across the 2.4.x line
@@ -150,8 +240,6 @@ cat <<EOF
   # .env to fall back to Redis on legacy patches (2.4.6 pre-p11, etc).
   redis:
     image: 'valkey/valkey:${VALKEY_VERSION}-alpine'
-    ports:
-      - "6379"
     sysctls:
       net.core.somaxconn: 1024
     ulimits:
@@ -159,12 +247,9 @@ cat <<EOF
       nofile:
         soft: 20000
         hard: 40000
-    healthcheck:
-      test: 'valkey-cli ping || exit 1'
-      interval: 30s
-      timeout: 30s
-      retries: 3
 EOF
+render_ports "6379"
+render_healthcheck "'valkey-cli ping || exit 1'" 12
 else
 cat <<EOF
 
@@ -173,8 +258,6 @@ cat <<EOF
   # Valkey - set CACHE_ENGINE=valkey in .env to switch.
   redis:
     image: 'redis:${REDIS_VERSION}-alpine'
-    ports:
-      - "6379"
     sysctls:
       net.core.somaxconn: 1024
     ulimits:
@@ -182,12 +265,9 @@ cat <<EOF
       nofile:
         soft: 20000
         hard: 40000
-    healthcheck:
-      test: 'redis-cli ping || exit 1'
-      interval: 30s
-      timeout: 30s
-      retries: 3
 EOF
+render_ports "6379"
+render_healthcheck "'redis-cli ping || exit 1'" 12
 fi
 render_network redis REDIS_IP
 
@@ -199,22 +279,21 @@ cat <<EOF
       args:
         USER_UID: "${HOST_UID}"
         USER_GID: "${HOST_GID}"
-        SITE_HOST: "${SITE_HOST}"
-        SITE_NAME: "${SITE_NAME}"
     volumes:
       - ./httpdocs:/var/www/html
       - ./dockerimages/config/nginx/nginx.conf:/etc/nginx/nginx.conf
       - ./dockerimages/config/nginx/sites/:/etc/nginx/sites-available
       - ./dockerimages/config/nginx/conf.d/:/etc/nginx/conf.d
+      # TLS certificate: server.crt / server.key from \`make cert\` (mkcert),
+      # otherwise a self-signed one the container creates and keeps here.
+      - ./dockerimages/config/nginx/certs:/etc/nginx/certs/host
     depends_on:
       - php-fpm
-    ports:
-      - "80:80"
-      - "443:443"
     environment:
       SITE_HOST: "${SITE_HOST}"
       USE_VARNISH: "${USE_VARNISH}"
 EOF
+render_ports "80:80" "443:443"
 render_network web WEB_IP
 
 cat <<EOF
@@ -222,8 +301,14 @@ cat <<EOF
   php-fpm:
     build:
       context: ./dockerimages/config/php-fpm
+      # Resolve php / composer / the prebuilt base against the registry on
+      # every build. Without it Docker prefers a tag that already sits in
+      # the local image store (an old "composer:2", say), however stale.
+      pull: true
       args:
         PHP_VERSION: "${PHP_VERSION}"
+        BASE_IMAGE: "${PHP_BASE_IMAGE}"
+        COMPOSER_VERSION: "${COMPOSER_VERSION}"
         N98_VERSION: "${N98_VERSION}"
         USER_UID: "${HOST_UID}"
         USER_GID: "${HOST_GID}"
@@ -236,15 +321,6 @@ cat <<EOF
       - ./dockerimages/config/php-fpm/users/.bashrc:/var/www/.bashrc
       - ./db_dumps:/var/www/db_dumps
       - magento-composer-cache:/var/www/.composer
-    depends_on:
-      - db
-      - redis
-      - opensearch
-      - mailhog
-    ports:
-      - "9000"
-      - "9001"
-      - "9003"
     environment:
       XDEBUG_CONFIG: "client_host=${XDEBUG_CLIENT_HOST}"
       PHP_IDE_CONFIG: "serverName=${SITE_NAME}Docker"
@@ -254,7 +330,20 @@ cat <<EOF
       MYSQL_USER: "\${MYSQL_USER}"
       MYSQL_PASSWORD: "\${MYSQL_PASSWORD}"
       ADMIN_EMAIL: "\${ADMIN_EMAIL}"
+      USE_RABBITMQ: "${USE_RABBITMQ}"
+    depends_on:
+      - db
+      - redis
+      - opensearch
+      - mailpit
 EOF
+if [[ "$USE_RABBITMQ" == "yes" ]]; then
+    echo "      - rabbitmq"
+fi
+render_ports "9000" "9001" "9003"
+# php-fpm accepts connections on 9000 (bash /dev/tcp: no extra binary, no
+# PHP start-up on every check).
+render_healthcheck "['CMD', 'bash', '-c', 'exec 3<>/dev/tcp/127.0.0.1/9000']" 24
 render_php_extra_hosts
 render_network php-fpm PHP_IP
 
@@ -285,17 +374,26 @@ cat <<EOF
       - DISABLE_INSTALL_DEMO_CONFIG=true
       - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
 EOF
+# Healthy once the node has formed its single-node cluster (yellow or
+# better), which is when setup:install and the indexers can use it.
+render_healthcheck "['CMD-SHELL', 'curl -fsS -o /dev/null \"http://localhost:9200/_cluster/health?wait_for_status=yellow&timeout=3s\"']" 60 30s
 render_network opensearch OPENSEARCH_IP
 
 cat <<EOF
 
-  mailhog:
-    image: mailhog/mailhog:latest
-    ports:
-      - "1025:1025"
-      - "8025:8025"
+  # Mailpit catches every mail the stack sends: web UI on 8025, SMTP on 1025.
+  # It replaces MailHog (unmaintained since 2020); the "mailhog" alias keeps
+  # an SMTP host stored in a project's configuration working.
+  mailpit:
+    image: axllent/mailpit:v1
+    environment:
+      # Accept whatever credentials an SMTP module has been configured with.
+      MP_SMTP_AUTH_ACCEPT_ANY: "1"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "1"
 EOF
-render_network mailhog MAILHOG_IP
+render_ports "1025:1025" "8025:8025"
+render_healthcheck "['CMD', '/mailpit', 'readyz']" 12
+render_network mailpit MAIL_IP mailhog
 
 cat <<EOF
 
@@ -307,11 +405,10 @@ cat <<EOF
       - PMA_PASSWORD=\${MYSQL_ROOT_PASSWORD}
       - MYSQL_ROOT_PASSWORD=\${MYSQL_ROOT_PASSWORD}
       - UPLOAD_LIMIT=300M
-    ports:
-      - "8080:80"
     depends_on:
       - db
 EOF
+render_ports "8080:80"
 render_network phpmyadmin PMA_IP
 
 # Optional: Node.js
@@ -330,27 +427,51 @@ cat <<EOF
     tty: true
     volumes:
       - ./httpdocs:/var/www/html
-    ports:
-      - "5173:5173"
 EOF
+render_ports "5173:5173"
 render_network nodejs NODE_IP
 fi
 
-# Optional: Varnish
+# Optional: Varnish. It reads the VCL once, at start, and Compose does not
+# see a mounted file change. The checksum label changes with the file, so
+# the `make up` after a `make rebuild-config` recreates the container and
+# a new VCL takes effect without a manual restart.
 if [[ "$USE_VARNISH" == "yes" ]]; then
+VCL_SUM="$(cksum < "${REPO_ROOT}/dockerimages/config/varnish/default.vcl" | cut -d' ' -f1)"
 cat <<EOF
 
   varnish:
     image: varnish:${VARNISH_VERSION}
+    labels:
+      bootstrap.vcl-checksum: "${VCL_SUM}"
     depends_on:
       - php-fpm
-    ports:
-      - "8081:80"
     volumes:
       - ./dockerimages/config/varnish/default.vcl:/etc/varnish/default.vcl
     command: "-p default_keep=36000 -p default_ttl=36000 -p default_grace=36000 -f /etc/varnish/default.vcl -s malloc,1G"
 EOF
+render_ports "8081:80"
 render_network varnish VARNISH_IP
+fi
+
+# Optional: RabbitMQ (AMQP on 5672, management UI on 15672). Queue contents
+# are disposable in a dev stack, so there is no named volume. The fixed
+# hostname keeps the node name, and with it the data directory, stable
+# across container recreation.
+if [[ "$USE_RABBITMQ" == "yes" ]]; then
+cat <<EOF
+
+  rabbitmq:
+    image: rabbitmq:${RABBITMQ_VERSION}-management-alpine
+    hostname: rabbitmq
+    environment:
+      # The built-in guest account only works from localhost.
+      RABBITMQ_DEFAULT_USER: magento
+      RABBITMQ_DEFAULT_PASS: magento
+EOF
+render_ports "5672:5672" "15672:15672"
+render_healthcheck "['CMD', 'rabbitmq-diagnostics', '-q', 'ping']" 60 20s
+render_network rabbitmq RABBITMQ_IP
 fi
 
 # Networks + volumes footer

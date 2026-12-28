@@ -9,6 +9,15 @@ sql_mode                = "STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO,NO_ENG
 character-set-server    = utf8mb4
 collation-server        = utf8mb4_unicode_ci
 
+# No binary log: a dev database is neither replicated nor restored to a
+# point in time. MySQL 8 writes one by default, and with it on the `magento`
+# user may not create triggers or functions (error 1419 "You do not have the
+# SUPER privilege and binary logging is enabled"). That stopped
+# setup:install on Magento 2.4.8, which creates the indexer triggers during
+# the install, and stops every import of a dump that holds triggers.
+# MariaDB has the binary log off by default and accepts the option.
+skip-log-bin
+
 [mysqldump]
 quick
 quote-names

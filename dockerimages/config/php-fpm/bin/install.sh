@@ -21,6 +21,19 @@ fi
 echo ">> composer install"
 composer install --no-interaction
 
+# Message queues go to RabbitMQ when the stack has it (USE_RABBITMQ=yes in
+# .env); without it Magento keeps its default, the database queue.
+AMQP_ARGS=()
+if [[ "${USE_RABBITMQ:-no}" == "yes" ]]; then
+    AMQP_ARGS=(
+        --amqp-host=rabbitmq
+        --amqp-port=5672
+        --amqp-user=magento
+        --amqp-password=magento
+        --amqp-virtualhost=/
+    )
+fi
+
 echo ">> bin/magento setup:install"
 php -d memory_limit=-1 bin/magento setup:install \
     --base-url="https://${SITE_HOST}/" \
@@ -52,6 +65,7 @@ php -d memory_limit=-1 bin/magento setup:install \
     --page-cache=redis \
     --page-cache-redis-server=redis \
     --page-cache-redis-db=1 \
+    "${AMQP_ARGS[@]}" \
     --cleanup-database
 
 bin/magento deploy:mode:set developer

@@ -6,14 +6,13 @@ backend default {
     .host = "web";
     .port = "8080";
     .first_byte_timeout = 600s;
-    .probe = {
-        .url = "/health_check.php";
-        .timeout = 2s;
-        .interval = 5s;
-        .window = 10;
-        .threshold = 5;
-        .initial = 2;
-    }
+    # No health probe, on purpose. With a single backend a probe has nothing
+    # to fail over to. All it did here was mark the backend sick and answer
+    # "503 Backend fetch failed" until enough probes had passed again (one
+    # every 5s: 3 after a start, 5 after an outage), so the site was down
+    # for 10-25s after every start, setup:install or long setup:upgrade,
+    # with the real error page hidden behind that 503. Without a probe
+    # Varnish simply asks nginx, and answers as soon as nginx does.
 }
 
 acl purge {
@@ -114,6 +113,18 @@ sub vcl_backend_response {
     }
     if (beresp.http.X-Magento-Debug) {
         set beresp.http.X-Magento-Cache-Control = beresp.http.Cache-Control;
+    }
+
+    # A 404 without Magento's tag header was not produced by Magento: it is
+    # nginx answering for a file that is not there, typically an empty
+    # httpdocs/ before the code is in place. Without cache headers it would
+    # be kept for default_ttl (10 hours in this stack) and go on hiding the
+    # store after `make install`. Magento's own 404 page carries
+    # X-Magento-Tags and stays cacheable.
+    if (beresp.status == 404 && !beresp.http.X-Magento-Tags) {
+        set beresp.uncacheable = true;
+        set beresp.ttl = 120s;
+        return (deliver);
     }
 
     if ((beresp.status != 200 && beresp.status != 404) || beresp.http.Cache-Control ~ "private") {

@@ -14,6 +14,32 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
 MODE="${1:-fast}"
+
+# ---- safety --------------------------------------------------------------
+# Every scenario below overwrites and then deletes .env and compose.yaml in
+# the repository root. In a configured checkout that takes the project's
+# configuration with it, so refuse to start there. Files left behind by an
+# interrupted smoke run (project "smoketest") do not count.
+smoke_owned() {
+    [[ ! -e "$1" ]] || grep -qE "$2" "$1"
+}
+if [[ "${SMOKE_OVERWRITE:-0}" != "1" ]]; then
+    if ! smoke_owned "$REPO_ROOT/.env" '^PROJECT_NAME=smoketest$' \
+       || ! smoke_owned "$REPO_ROOT/compose.yaml" '^# Project +: smoketest$'; then
+        cat >&2 <<'EOF'
+✗ this checkout is configured: .env / compose.yaml belong to a project, and
+  the smoke tests delete both files.
+
+  Run them where neither file exists, for example in a second working tree:
+
+      git worktree add ../bootstrap-test && make -C ../bootstrap-test test
+
+  SMOKE_OVERWRITE=1 make test runs here anyway and removes your configuration.
+EOF
+        exit 1
+    fi
+fi
+
 FIXTURES_DIR="$REPO_ROOT/tests/fixtures"
 TEMPLATES_DIR="$REPO_ROOT/dockerimages/templates"
 PASSED=0
@@ -93,6 +119,32 @@ for svc in ('php-fpm', 'web'):
     args = d['services'][svc]['build']['args']
     assert str(args['USER_UID']) == env['HOST_UID'], f'{svc} USER_UID != HOST_UID'
     assert str(args['USER_GID']) == env['HOST_GID'], f'{svc} USER_GID != HOST_GID'
+php_args = d['services']['php-fpm']['build']['args']
+assert php_args['BASE_IMAGE'] == 'base', 'php-fpm BASE_IMAGE must default to the local base stage'
+assert str(php_args['COMPOSER_VERSION']) == env['COMPOSER_VERSION'], 'php-fpm COMPOSER_VERSION != .env'
+assert d['services']['php-fpm']['build'].get('pull') is True, 'php-fpm build must pull (stale local tags would win otherwise)'
+svc = d['services']
+# make up waits for these to turn healthy
+for name in ('db', 'redis', 'opensearch', 'php-fpm', 'mailpit'):
+    assert 'healthcheck' in svc[name], f'{name} has no healthcheck'
+# Mailpit replaced MailHog; the old DNS name must keep resolving
+assert 'mailhog' not in svc, 'the mailhog service is back'
+net = next(iter(d['networks']))
+assert 'mailhog' in svc['mailpit']['networks'][net]['aliases'], 'mailpit lost the mailhog alias'
+# the nginx image is project independent: domain at run time, certificate from the mount
+assert 'SITE_HOST' not in svc['web']['build']['args'], 'web image must not bake the domain in'
+assert any('nginx/certs' in str(v) for v in svc['web']['volumes']), 'web has no certs mount'
+published = sorted(n for n, c in svc.items() if 'ports' in c)
+if env.get('PUBLISH_PORTS') == 'no':
+    assert not published, f'PUBLISH_PORTS=no but {published} publish ports'
+else:
+    assert {'db', 'web', 'mailpit', 'phpmyadmin'} <= set(published), f'ports missing, only {published} publish'
+# a changed VCL must recreate the varnish container on the next make up
+if 'varnish' in svc:
+    assert str(svc['varnish'].get('labels', {}).get('bootstrap.vcl-checksum', '')).isdigit(), 'varnish has no VCL checksum label'
+assert ('rabbitmq' in svc) == (env.get('USE_RABBITMQ') == 'yes'), 'rabbitmq service does not follow USE_RABBITMQ'
+if 'rabbitmq' in svc:
+    assert 'rabbitmq' in svc['php-fpm']['depends_on'] and svc['php-fpm']['environment']['USE_RABBITMQ'] == 'yes'
 print('services:', sorted(d['services'].keys()), 'ids:', env['HOST_UID'] + ':' + env['HOST_GID'])
 " > /tmp/smoke-yaml.log 2>&1; then
             pass "compose.yaml structurally valid ($(grep services: /tmp/smoke-yaml.log | head -1))"
@@ -133,8 +185,8 @@ print('services:', sorted(d['services'].keys()), 'ids:', env['HOST_UID'] + ':' +
     # `docker volume create` is idempotent.
     docker volume create magento-composer-cache > /dev/null 2>&1 || true
 
-    # 7. up
-    if ! docker compose up -d --build > /tmp/smoke-up.log 2>&1; then
+    # 7. up, and wait for the healthchecks the way `make up` does
+    if ! docker compose up -d --build --wait --wait-timeout 300 > /tmp/smoke-up.log 2>&1; then
         fail "$fixture_name (docker compose up failed)"
         tail -30 /tmp/smoke-up.log | sed 's/^/    /'
         docker compose down -v --remove-orphans > /dev/null 2>&1 || true
@@ -160,7 +212,23 @@ print('services:', sorted(d['services'].keys()), 'ids:', env['HOST_UID'] + ':' +
         docker compose logs --tail=30 web | sed 's/^/    /'
     fi
 
-    # 8. tear down
+    # 8. the application user must be able to create triggers. MySQL refuses
+    # that while it writes a binary log (error 1419), which broke
+    # setup:install on Magento 2.4.8; server.cnf turns the log off.
+    if docker compose exec -T db sh -c '
+            client=$(command -v mariadb || command -v mysql)
+            MYSQL_PWD="$MYSQL_PASSWORD" "$client" -h 127.0.0.1 -u"$MYSQL_USER" "$MYSQL_DATABASE" -e "
+                CREATE TABLE smoke_trigger_check (id INT);
+                CREATE TRIGGER smoke_trigger_check_ai AFTER INSERT ON smoke_trigger_check
+                    FOR EACH ROW SET @smoke = 1;
+                DROP TABLE smoke_trigger_check;"' > /tmp/smoke-trigger.log 2>&1; then
+        pass "the database user can create triggers"
+    else
+        fail "$fixture_name (the database user cannot create triggers)"
+        sed 's/^/    /' /tmp/smoke-trigger.log
+    fi
+
+    # 9. tear down
     info "tearing stack down"
     docker compose down -v --remove-orphans > /dev/null 2>&1 || true
     pass "$fixture_name (full mode completed)"
@@ -224,6 +292,34 @@ print('services:', sorted(d['services'].keys()))
     pass "$preset_name (preset path validated)"
 }
 
+# ---- prebuilt php-fpm base image (render-only) ---------------------------
+# PREBUILT_IMAGES=yes must point the php-fpm build at <repository>:<php>,
+# and a pinned Composer / n98 version must fall back to the local base
+# stage. Render-only: nothing is pulled, so the repository is a dummy.
+# Extra arguments are VAR=value pairs handed to init.sh through env.
+run_prebuilt_check() {
+    local label="$1" expected="$2"; shift 2
+
+    hdr "prebuilt: $label"
+
+    rm -f "$REPO_ROOT/.env" "$REPO_ROOT/compose.yaml"
+    if ! env "$@" CONFIG_FILE="$FIXTURES_DIR/minimal.env" \
+            bash dockerimages/bin/init.sh > /tmp/smoke-configure.log 2>&1; then
+        fail "prebuilt-$label (configure failed)"
+        sed 's/^/    /' /tmp/smoke-configure.log
+        return
+    fi
+
+    local got
+    got="$(grep -m1 -E '^[[:space:]]+BASE_IMAGE:' compose.yaml \
+            | sed -E 's/^[[:space:]]+BASE_IMAGE: *"?([^"]*)"?$/\1/')"
+    if [[ "$got" == "$expected" ]]; then
+        pass "prebuilt-$label (php-fpm BASE_IMAGE=$got)"
+    else
+        fail "prebuilt-$label (php-fpm BASE_IMAGE=$got, expected $expected)"
+    fi
+}
+
 # ---- run all fixtures ----------------------------------------------------
 for fixture in minimal full-stack mageos mageos-3 mageos-4 magento-249 valkey; do
     run_scenario "$fixture" || true
@@ -238,6 +334,62 @@ if compgen -G "$TEMPLATES_DIR/*.env" > /dev/null; then
     done
 else
     info "no presets in $TEMPLATES_DIR — skipping preset checks"
+fi
+
+# ---- prebuilt base image selection ---------------------------------------
+# minimal.env runs PHP 8.3, so the expected tag is :8.3.
+run_prebuilt_check "enabled" "registry.example/magento-php-fpm:8.3" \
+    PREBUILT_IMAGES=yes PREBUILT_PHP_IMAGE=registry.example/magento-php-fpm || true
+run_prebuilt_check "composer-pinned" "base" \
+    PREBUILT_IMAGES=yes PREBUILT_PHP_IMAGE=registry.example/magento-php-fpm COMPOSER_VERSION=2.2 || true
+run_prebuilt_check "n98-pinned" "base" \
+    PREBUILT_IMAGES=yes PREBUILT_PHP_IMAGE=registry.example/magento-php-fpm N98_VERSION=9.5.1 || true
+
+# ---- host ports ------------------------------------------------------------
+# PUBLISH_PORTS=no must leave no service with a host port, =yes must bring
+# them back. "no" only exists on Linux (elsewhere the renderer forces yes).
+run_ports_check() {
+    local value="$1" expected="$2" got
+    rm -f "$REPO_ROOT/.env" "$REPO_ROOT/compose.yaml"
+    if ! env PUBLISH_PORTS="$value" CONFIG_FILE="$FIXTURES_DIR/minimal.env" \
+            bash dockerimages/bin/init.sh > /tmp/smoke-configure.log 2>&1; then
+        fail "ports-$value (configure failed)"
+        sed 's/^/    /' /tmp/smoke-configure.log
+        return
+    fi
+    got="$(grep -c -E '^    ports:' compose.yaml || true)"
+    if [[ "$expected" == "none" && "$got" -eq 0 ]] || [[ "$expected" == "some" && "$got" -gt 0 ]]; then
+        pass "ports-$value ($got services publish host ports)"
+    else
+        fail "ports-$value ($got services publish host ports, expected $expected)"
+    fi
+}
+hdr "host ports: PUBLISH_PORTS"
+run_ports_check yes some
+if [[ "$(uname -s)" == Linux* ]]; then
+    run_ports_check no none
+else
+    info "PUBLISH_PORTS=no is Linux only - skipped on $(uname -s)"
+fi
+
+# ---- re-configure over an existing .env ----------------------------------
+# `make configure` on a checkout that already has a .env must re-derive the
+# cache / Varnish / Composer tags from the matrix instead of inheriting the
+# ones of the previous stack (the Makefile includes and exports .env).
+# mageos.env selects Valkey 8.1 + Varnish 7.7, magento-249.env needs 9 + 8.
+hdr "reconfigure: matrix-derived keys follow the new release"
+rm -f "$REPO_ROOT/.env" "$REPO_ROOT/compose.yaml"
+if make --no-print-directory configure FILE="$FIXTURES_DIR/mageos.env" > /tmp/smoke-configure.log 2>&1 \
+   && make --no-print-directory configure FILE="$FIXTURES_DIR/magento-249.env" > /tmp/smoke-configure.log 2>&1; then
+    got="$(grep -E '^(VALKEY_VERSION|VARNISH_VERSION)=' .env | paste -sd' ' -)"
+    if [[ "$got" == "VALKEY_VERSION=9 VARNISH_VERSION=8" ]]; then
+        pass "reconfigure ($got)"
+    else
+        fail "reconfigure (got $got, expected VALKEY_VERSION=9 VARNISH_VERSION=8)"
+    fi
+else
+    fail "reconfigure (configure failed)"
+    sed 's/^/    /' /tmp/smoke-configure.log
 fi
 
 # ---- final cleanup -------------------------------------------------------

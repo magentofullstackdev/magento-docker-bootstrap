@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Composer from the host: runs inside the php-fpm container, in the folder
+# under httpdocs/ you are in (the Magento root from anywhere else).
+#   bin/composer require vendor/module
+exec "$(dirname "${BASH_SOURCE[0]}")/_container" composer "$@"

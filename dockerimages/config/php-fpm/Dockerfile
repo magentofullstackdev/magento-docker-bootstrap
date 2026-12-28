@@ -1,12 +1,34 @@
 # =====================================================================
 # PHP-FPM image for Magento / MageOS development.
 # Version chosen at build time via PHP_VERSION ARG (default 8.4).
-# Includes: composer 2, n98-magerun2, xdebug 3, mhsendmail (behind the
-# sendmail-mailhog shim for Symfony Mailer), ImageMagick,
+# Includes: composer 2, n98-magerun2, xdebug 3, msmtp as sendmail (all
+# mail goes to Mailpit), ImageMagick,
 # bash-completion for n98 + m2install, sudoers for www-data.
+#
+# Two stages:
+#   base   everything that does not depend on the host: PHP, extensions,
+#          Composer, n98. Slow to build (minutes). This is the stage the
+#          publish-images workflow pushes to the registry.
+#   final  helper scripts from this checkout + www-data remapped to the
+#          host UID/GID. Builds in seconds.
+# BASE_IMAGE picks what the final stage starts from: the local "base"
+# stage (default, full local build) or a published base image
+# (PREBUILT_IMAGES=yes in .env, see dockerimages/bin/render-compose.sh).
+# BuildKit skips the "base" stage entirely when it is not used.
 # =====================================================================
 ARG PHP_VERSION=8.4
-FROM php:${PHP_VERSION}-fpm-bookworm
+# Tag of the official composer image the binary is copied from. "2" follows
+# the latest 2.x release: Composer ships security fixes only on its newest
+# minor (and on the 2.2 LTS), so a pinned minor goes stale within months.
+ARG COMPOSER_VERSION=2
+ARG BASE_IMAGE=base
+
+FROM composer:${COMPOSER_VERSION} AS composer
+
+# =====================================================================
+# Stage "base": host-independent, published by CI
+# =====================================================================
+FROM php:${PHP_VERSION}-fpm-bookworm AS base
 # Re-declared so ${PHP_VERSION} is readable inside RUN steps.
 ARG PHP_VERSION
 
@@ -29,7 +51,7 @@ RUN apt-get update \
         apt-utils ca-certificates curl \
         cron git gzip sudo zip unzip vim less \
         mariadb-client \
-        rsyslog sendmail sendmail-bin \
+        rsyslog msmtp \
         bash-completion \
         libbz2-dev libmcrypt-dev libjpeg62-turbo-dev libonig-dev \
         libwebp-dev libpng-dev libfreetype6-dev libavif-dev libsodium-dev \
@@ -93,11 +115,13 @@ RUN pecl channel-update pecl.php.net \
     && docker-php-ext-enable xdebug
 
 # ---------------------------------------------------------------------
-# 6. Composer 2 + n98-magerun2 + mhsendmail
+# 6. Composer 2 + n98-magerun2 + outgoing mail
 # ---------------------------------------------------------------------
-# Pin Composer to 2.10 - Adobe's current table lists 2.10 on every 2.4.x
-# line (2.2.26+ on 2.4.6) and MageOS 3.x certifies 2.10.2.
-COPY --from=composer:2.10 /usr/bin/composer /usr/local/bin/composer
+# Composer comes from the official image selected by COMPOSER_VERSION (top
+# of this file). Adobe's table still lists 2.10 (2.2.26+ on 2.4.6), a line
+# that stopped receiving security fixes at 2.10.3; MageOS CI runs the
+# current 2.11.x on every 2.4.7+ release.
+COPY --from=composer /usr/bin/composer /usr/local/bin/composer
 
 # n98-magerun2 release to bake in. "auto" = latest phar, except on PHP 8.1
 # where n98 10.x no longer runs (requires PHP 8.2+) and 9.5.1 is used.
@@ -115,9 +139,24 @@ RUN set -eux; \
     chmod +x /usr/local/bin/n98-magerun2.phar; \
     php /usr/local/bin/n98-magerun2.phar --version
 
-RUN curl -sSL -o /usr/local/bin/mhsendmail \
-        https://github.com/mailhog/mhsendmail/releases/download/v0.2.0/mhsendmail_linux_amd64 \
-    && chmod +x /usr/local/bin/mhsendmail
+# Outgoing mail: /usr/sbin/sendmail is msmtp, set up to hand every message
+# to the mailpit service (web UI on port 8025), so nothing leaves the
+# machine. msmtp understands the sendmail switches both PHP mail() and
+# Symfony Mailer use (-t, -i, -f, recipients as arguments) and is a Debian
+# package, so it exists for every architecture (the mhsendmail binary it
+# replaces was amd64 only). The real sendmail MTA is no longer installed:
+# a stray call to /usr/sbin/sendmail must not try to deliver to the world.
+RUN printf '%s\n' \
+        '# Written by the php-fpm image: deliver everything to Mailpit.' \
+        'account default' \
+        'host mailpit' \
+        'port 1025' \
+        'from magento@localhost' \
+        'tls off' \
+        'auth off' \
+        > /etc/msmtprc \
+    && ln -sf /usr/bin/msmtp /usr/sbin/sendmail \
+    && /usr/sbin/sendmail --version | head -n1
 
 # ---------------------------------------------------------------------
 # 7. Bash completion for n98 + m2install
@@ -128,6 +167,36 @@ RUN curl -sSL -o /etc/bash_completion.d/n98-magerun2.phar.bash \
         https://raw.githubusercontent.com/yvoronoy/m2install/master/m2install-bash-completion \
     && echo "source /etc/bash_completion" >> /root/.bashrc \
     && echo "source /etc/bash_completion" >> /var/www/.bashrc.system
+
+# ---------------------------------------------------------------------
+# Self-test of the base stage
+# ---------------------------------------------------------------------
+# Fails the build when a PHP extension Magento / MageOS requires is
+# missing, so a broken image is never started nor published. The PECL
+# extras of step 4 are installed with `|| true` (a new PHP release can
+# outrun PECL), so a missing one only prints a warning here, unless
+# STRICT_EXTENSIONS=1, which is what the publish workflow builds with.
+ARG STRICT_EXTENSIONS=0
+RUN COMPOSER_ALLOW_SUPERUSER=1 composer --version \
+    && php -r ' \
+        $have = array_map("strtolower", array_merge(get_loaded_extensions(), get_loaded_extensions(true))); \
+        $missing = fn(array $list) => array_values(array_filter($list, fn($e) => !in_array(strtolower($e), $have, true))); \
+        $required = $missing(["bcmath", "ctype", "curl", "dom", "fileinfo", "ftp", "gd", "hash", "iconv", "intl", "json", \
+            "libxml", "mbstring", "openssl", "pcntl", "pcre", "pdo_mysql", "simplexml", "soap", "sockets", "sodium", \
+            "xml", "xmlwriter", "xsl", "zip", "zlib", "Zend OPcache"]); \
+        $extras = $missing(["igbinary", "imagick", "mailparse", "msgpack", "oauth", "redis", "xdebug", "yaml"]); \
+        if ($extras) { fwrite(STDERR, "WARNING: optional PHP extensions missing: " . implode(", ", $extras) . PHP_EOL); } \
+        if ($required) { fwrite(STDERR, "ERROR: required PHP extensions missing: " . implode(", ", $required) . PHP_EOL); exit(1); } \
+        if ($extras && getenv("STRICT_EXTENSIONS") === "1") { fwrite(STDERR, "ERROR: STRICT_EXTENSIONS=1, refusing an incomplete image" . PHP_EOL); exit(1); } \
+        echo "self-test ok: PHP ", PHP_VERSION, ", ", count($have), " extensions loaded", PHP_EOL; \
+    '
+
+# =====================================================================
+# Stage "final": host-specific layer on top of the base (local stage or
+# published image, see BASE_IMAGE at the top). Everything below is cheap,
+# so the helper scripts always come from this checkout.
+# =====================================================================
+FROM ${BASE_IMAGE} AS final
 
 # ---------------------------------------------------------------------
 # 8. Helper scripts + sudoers + permissions
@@ -147,7 +216,7 @@ ARG USER_GID=1000
 # fail the build. Only image-internal paths are chowned here; bind mounts
 # are never touched, they already belong to the host user by construction.
 RUN set -eux; \
-    chmod +x /usr/local/bin/install.sh /usr/local/bin/user-sudoers /usr/local/bin/sendmail-mailhog; \
+    chmod +x /usr/local/bin/install.sh /usr/local/bin/create-project.sh /usr/local/bin/user-sudoers; \
     /usr/local/bin/user-sudoers; \
     groupmod -o -g "${USER_GID}" www-data; \
     usermod -o -u "${USER_UID}" -g "${USER_GID}" www-data; \

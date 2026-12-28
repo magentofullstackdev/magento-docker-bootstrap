@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# bin/magento from the host: runs inside the php-fpm container.
+#   bin/magento cache:flush
+exec "$(dirname "${BASH_SOURCE[0]}")/_container" php /var/www/html/bin/magento "$@"

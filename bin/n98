@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# n98-magerun2 from the host: runs inside the php-fpm container.
+#   bin/n98 sys:info
+exec "$(dirname "${BASH_SOURCE[0]}")/_container" n98-magerun2.phar "$@"

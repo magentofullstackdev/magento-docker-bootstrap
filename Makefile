@@ -17,10 +17,67 @@ ifneq (,$(wildcard ./.env))
     export
 endif
 
+# `make configure` starts a new configuration, so the keys the configurator
+# derives from the compatibility matrix must not be inherited from the .env
+# included above: a Valkey 8.1 / Varnish 7.7 left by a MageOS setup would
+# otherwise stick to a Magento 2.4.9 one. Only values that come from the
+# file are dropped; one given on the command line still wins
+# (make configure PRESET=... VARNISH_VERSION=7.7).
+CONFIGURE_FRESH_KEYS := REDIS_VERSION VALKEY_VERSION VARNISH_VERSION COMPOSER_VERSION
+CONFIGURE_ENV := env $(foreach k,$(CONFIGURE_FRESH_KEYS),$(if $(filter file,$(origin $(k))),-u $(k)))
+
 PROJECT       ?= $(COMPOSE_PROJECT_NAME)
 SITE_HOST     ?= magento.local
 PHP_EXEC      := $(DC) exec -u www-data php-fpm
 PHP_EXEC_ROOT := $(DC) exec php-fpm
+
+# Block until every service with a healthcheck (db, cache, OpenSearch,
+# php-fpm, mail) reports healthy, so the next command can use the stack
+# straight away. Compose v2 only; docker-compose v1 has no --wait.
+ifeq ($(DC),docker compose)
+    WAIT := --wait --wait-timeout 300
+endif
+WAIT_HINT := (echo "✗ a service did not become healthy in time - check 'make ps' and 'make logs'" >&2; exit 1)
+
+# $(call cli,VAR): the value of VAR when it was given on the command line,
+# empty otherwise. For short, generic names (NAME, VERSION, ...) that a
+# shell may well export for its own purposes.
+cli = $(if $(filter command line,$(origin $(1))),$($(1)))
+
+# Database snapshots (dockerimages/bin/snapshot.sh). SNAPSHOT=no, on the
+# command line or in .env, turns the automatic ones off.
+SNAPSHOT_SH := DC="$(DC)" SNAPSHOT="$(SNAPSHOT)" bash dockerimages/bin/snapshot.sh
+
+# What `make create-project` installs: by default the release picked in
+# `make configure`. REPO= / PACKAGE= / VERSION= replace one part each.
+ifeq ($(FLAVOUR),mageos)
+    CP_REPO    := https://repo.mage-os.org/
+    CP_PACKAGE := mage-os/project-community-edition
+    CP_VERSION := $(MAGENTO_VERSION)
+else
+    CP_REPO    := https://repo.magento.com/
+    CP_PACKAGE := magento/project-community-edition
+    # MAGENTO_VERSION is a release line (2.4.8): the constraint resolves to
+    # its newest patch (2.4.8-p5), the one the compatibility matrix follows.
+    CP_VERSION := $(MAGENTO_VERSION).*
+endif
+
+# Where the helper services answer. With PUBLISH_PORTS=no (Linux) nothing
+# is published on the host and each service is reached on its container IP.
+ifeq ($(PUBLISH_PORTS)-$(HOST_OS),no-linux)
+    IP_BASE      := 10.10.$(DOCKER_SUBNET_BASE)
+    URL_PMA      := http://$(IP_BASE).9
+    URL_MAIL     := http://$(IP_BASE).8:8025
+    URL_VARNISH  := http://$(IP_BASE).10
+    URL_RABBITMQ := http://$(IP_BASE).11:15672
+    DB_ADDRESS   := $(IP_BASE).2:3306
+else
+    URL_PMA      := http://localhost:8080
+    URL_MAIL     := http://localhost:8025
+    URL_VARNISH  := http://localhost:8081
+    URL_RABBITMQ := http://localhost:15672
+    DB_ADDRESS   := localhost:3300
+endif
 
 # Pretty banner shown after `up` / `start` / `init` / `rebuild`.
 define BANNER
@@ -30,9 +87,11 @@ define BANNER
 @echo "      Accedi:"
 @echo ""
 @echo "      Web server:   https://$(SITE_HOST)/"
-@echo "      PHPMyAdmin:   http://localhost:8080"
-@echo "      Local emails: http://localhost:8025"
-@if [ "$(USE_VARNISH)" = "yes" ]; then echo "      Varnish:      http://localhost:8081"; fi
+@echo "      PHPMyAdmin:   $(URL_PMA)"
+@echo "      Local emails: $(URL_MAIL)"
+@echo "      Database:     $(DB_ADDRESS)"
+@if [ "$(USE_VARNISH)" = "yes" ]; then echo "      Varnish:      $(URL_VARNISH)"; fi
+@if [ "$(USE_RABBITMQ)" = "yes" ]; then echo "      RabbitMQ:     $(URL_RABBITMQ)  (magento / magento)"; fi
 @echo ""
 @echo "===================== OK ====================="
 @echo ""
@@ -48,18 +107,18 @@ help:  ## Show this help
 	@echo ""
 
 ##@ Setup (run these once after cloning)
-.PHONY: configure presets rebuild-config check
+.PHONY: configure presets rebuild-config check cert ensure-cert
 configure:  ## Configure the stack. Interactive (Quick/Custom), or PRESET=name [PROJECT_NAME=x DOMAIN=x.local USE_NODE=yes] / FILE=path for non-interactive
 	@if [[ -n "$(PRESET)" ]]; then \
 	    PRESET="$(PRESET)" \
 	    PROJECT_NAME="$(PROJECT_NAME)" \
 	    SITE_HOST="$(DOMAIN)" \
 	    USE_NODE="$(USE_NODE)" \
-	    bash dockerimages/bin/init.sh; \
+	    $(CONFIGURE_ENV) bash dockerimages/bin/init.sh; \
 	elif [[ -n "$(FILE)" ]]; then \
-	    CONFIG_FILE="$(FILE)" bash dockerimages/bin/init.sh; \
+	    CONFIG_FILE="$(FILE)" $(CONFIGURE_ENV) bash dockerimages/bin/init.sh; \
 	else \
-	    bash dockerimages/bin/init.sh; \
+	    $(CONFIGURE_ENV) bash dockerimages/bin/init.sh; \
 	fi
 
 presets:  ## List the stack presets shipped under dockerimages/templates/
@@ -78,19 +137,35 @@ check:  ## Verify .env + compose.yaml exist
 ensure-volumes:  ## Ensure external Docker volumes exist (idempotent)
 	@docker volume create magento-composer-cache >/dev/null
 
+# Where mkcert is set up on the host, keep the HTTPS certificate of the
+# local domain current. A no-op everywhere else (self-signed certificate).
+ensure-cert:
+	@DC="$(DC)" bash dockerimages/bin/cert.sh auto
+
+cert: check  ## Browser-trusted HTTPS for the local domain (needs mkcert on the host)
+	@DC="$(DC)" bash dockerimages/bin/cert.sh install
+
 ##@ Container lifecycle (mirrors the original `project` script)
-.PHONY: init up start stop restart kill rebuild build logs ps ensure-volumes
-init: check ensure-volumes  ## Build with --no-cache and start (use after first `configure`)
+.PHONY: init up start stop restart kill rebuild build update logs ps ensure-volumes
+init: check ensure-volumes ensure-cert  ## Build with --no-cache and start (use after first `configure`)
 	@$(DC) build --no-cache
-	@$(DC) up -d
+	@$(DC) up -d --remove-orphans $(WAIT) || $(WAIT_HINT)
 	$(BANNER)
 
-up: check ensure-volumes  ## Start containers (build if needed)
-	@$(DC) up -d --build
+up: check ensure-volumes ensure-cert  ## Start containers (build if needed) and wait until they are ready
+	@$(DC) up -d --build --remove-orphans $(WAIT) || $(WAIT_HINT)
 	$(BANNER)
 
-start: check ensure-volumes  ## Start already-built containers
+start: check ensure-volumes ensure-cert  ## Start already-built containers and wait until they are ready
 	@$(DC) start
+	@$(DC) up -d --no-build --no-recreate $(WAIT) || $(WAIT_HINT)
+	$(BANNER)
+
+update: check ensure-volumes ensure-cert  ## Pull newer images, rebuild on current bases, recreate what changed (keeps the DB)
+	@$(DC) pull --ignore-buildable
+	@$(DC) build --pull
+	@$(DC) up -d --remove-orphans $(WAIT) || $(WAIT_HINT)
+	@echo "✓ images are current. Old layers stay on disk until 'docker image prune'."
 	$(BANNER)
 
 stop:  ## Stop containers (keep data)
@@ -100,15 +175,17 @@ restart:  ## Restart all containers
 	@$(DC) restart
 	@echo "DONE --- All containers were successfully restarted"
 
-kill:  ## Stop + remove containers AND volumes (destroys DB!)
+kill:  ## Stop + remove containers AND volumes (destroys DB! saved to db_dumps/snapshots/auto first, SNAPSHOT=no skips)
+	@$(SNAPSHOT_SH) auto kill
 	@$(DC) stop
 	@$(DC) down -v
 
-rebuild: check ensure-volumes  ## kill + build --no-cache + up (full reset, destroys DB!)
+rebuild: check ensure-volumes ensure-cert  ## kill + build --no-cache + up (full reset, destroys DB! saved first like `kill`)
+	@$(SNAPSHOT_SH) auto rebuild
 	@$(DC) stop
 	@$(DC) down -v
 	@$(DC) build --no-cache
-	@$(DC) up -d
+	@$(DC) up -d --remove-orphans $(WAIT) || $(WAIT_HINT)
 	$(BANNER)
 
 build: check  ## Build images (with cache)
@@ -180,13 +257,20 @@ setdomain: check  ## Change the local domain (usage: make setdomain DOMAIN=newna
 	    sed -i.bak "s/^SITE_HOST=.*/SITE_HOST=$(DOMAIN)/" .env && rm -f .env.bak; \
 	    bash dockerimages/bin/render-compose.sh; \
 	    echo ""; \
-	    echo "✓ domain updated to $(DOMAIN). Run 'make rebuild' (destroys DB) or"; \
-	    echo "  'make stop && make up' (keeps DB) to apply changes to running containers."; \
-	    echo "  Don't forget to update /etc/hosts — 'make sethostip' will do it for you."; \
+	    echo "✓ domain updated to $(DOMAIN). Run 'make up' to apply it: the database is kept,"; \
+	    echo "  no image is rebuilt and the HTTPS certificate follows the new name."; \
+	    echo "  Then 'make sethostip' for /etc/hosts, and set Magento's base URLs to the new domain."; \
 	fi
 
 ##@ Magento workflows
-.PHONY: install import-db composer-install
+.PHONY: create-project install import-db composer-install
+create-project: check  ## New Magento / MageOS project in httpdocs/, release from .env (optional REPO= PACKAGE= VERSION=)
+	@$(PHP_EXEC) env \
+	    CP_REPO="$(or $(call cli,REPO),$(CP_REPO))" \
+	    CP_PACKAGE="$(or $(call cli,PACKAGE),$(CP_PACKAGE))" \
+	    CP_VERSION="$(or $(call cli,VERSION),$(CP_VERSION))" \
+	    /usr/local/bin/create-project.sh
+
 install: check  ## Fresh Magento setup:install (uses ADMIN_*/MYSQL_* from .env)
 	@$(PHP_EXEC) bash -c 'cd /var/www/html && /usr/local/bin/install.sh'
 
@@ -214,6 +298,17 @@ compile: check  ## setup:upgrade + setup:di:compile
 
 static-deploy: check  ## setup:static-content:deploy -f
 	@$(PHP_EXEC) bash -c 'cd /var/www/html && bin/magento setup:static-content:deploy -f'
+
+##@ Database snapshots (restore points; `kill` / `rebuild` / `clean-all` take one automatically)
+.PHONY: snapshot snapshots snapshot-restore
+snapshot: check  ## Save the database to db_dumps/snapshots/ (usage: make snapshot [NAME=before-upgrade])
+	@$(SNAPSHOT_SH) create "$(call cli,NAME)"
+
+snapshots:  ## List the snapshots (manual and automatic)
+	@$(SNAPSHOT_SH) list
+
+snapshot-restore: check  ## Replace the database with a snapshot (usage: make snapshot-restore NAME=<name|latest>)
+	@$(SNAPSHOT_SH) restore "$(call cli,NAME)"
 
 ##@ Database utilities
 .PHONY: db-export db-cli redis-flush
@@ -247,15 +342,24 @@ xdebug-status: check  ## Show current Xdebug state (on/off)
 	    || echo "Xdebug: OFF"
 
 ##@ Tests
-.PHONY: test test-full
+.PHONY: test test-full test-e2e
 test:  ## Run fast smoke tests (configure + render + validate, no docker run)
 	@bash tests/smoke.sh
 
 test-full:  ## Run full smoke tests (also pulls images and brings stack up)
 	@bash tests/smoke.sh --full
 
+test-e2e:  ## Install a real store in a throwaway copy and exercise it (10-20 min; optional PRESET= REPO= KEEP=1)
+	@bash tests/e2e.sh "$(or $(PRESET),mageos-latest)" "$(call cli,REPO)" "$(call cli,KEEP)"
+
 ##@ Cleanup
 .PHONY: clean-all
 clean-all: kill  ## kill + delete .env / compose.yaml / install flag (clean checkout)
 	@rm -f .env compose.yaml httpdocs/.install-done
 	@echo "✓ project reset to a clean checkout"
+
+# ---------------------------------------------------------------------
+# Your own targets: put them in Makefile.local (ignored by git). They can
+# use everything defined above ($(DC), $(PHP_EXEC), the .env values) and
+# show up in `make help` when they carry a "## description".
+-include Makefile.local

@@ -11,6 +11,15 @@ compose.yaml
 /db_dumps/*
 !/db_dumps/.gitkeep
 
+# TLS certificate of the local domain (`make cert`, or self-signed) and the
+# vhost the web container renders at start
+/dockerimages/config/nginx/certs/*
+!/dockerimages/config/nginx/certs/.gitkeep
+/dockerimages/config/nginx/conf.d/default.conf
+
+# Personal make targets (see README, "Your own make targets")
+/Makefile.local
+
 # OS junk
 .DS_Store
 Thumbs.db

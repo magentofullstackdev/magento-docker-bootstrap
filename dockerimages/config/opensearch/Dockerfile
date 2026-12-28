@@ -6,7 +6,7 @@
 # have to be installed at build time. Version comes from .env via the
 # OPENSEARCH_VERSION build arg in compose.yaml.
 # =====================================================================
-ARG OPENSEARCH_VERSION=3.9.0
+ARG OPENSEARCH_VERSION=3.10.1
 FROM opensearchproject/opensearch:${OPENSEARCH_VERSION}
 
 RUN bin/opensearch-plugin install --batch analysis-icu analysis-phonetic

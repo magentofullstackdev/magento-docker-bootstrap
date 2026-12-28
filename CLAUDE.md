@@ -25,7 +25,7 @@ The full command list is in the [README](README.md#command-reference). Run `make
 
 Walk through one of the three scenarios in [docs/INSTALL.md](docs/INSTALL.md), depending on what they have:
 
-1. **Nothing yet, want fresh install** → Scenario A (fresh Magento) or B (fresh MageOS). Ask which platform; if unsure, MageOS is friendlier (no Adobe Marketplace credentials).
+1. **Nothing yet, want fresh install** → Scenario A (fresh Magento) or B (fresh MageOS). Ask which platform; if unsure, MageOS is friendlier (no Adobe Marketplace credentials). The code comes from `make create-project` (repository, package and version from `.env`; `REPO=` / `PACKAGE=` / `VERSION=` override), then `make install`. For Magento without Marketplace keys: `make create-project REPO=https://mirror.mage-os.org/`.
 2. **They have a Git repo already** → Scenario C (clone existing). Make sure they put it in `httpdocs/` directly, not in a subfolder.
 3. **They have a DB dump too** → After Scenario C, run `make import-db FILE=path/to/dump.sql.gz`.
 
@@ -48,7 +48,27 @@ Diagnose in this order:
 3. Run `make sethostip` — this writes the container IP into `/etc/hosts`. Most "domain not loading" issues are missing hosts entries.
 4. Check `make logs` for the `web` container.
 5. If nginx logs say `host not found in upstream "varnish"` after a `make start`, that's a known race condition fixed in newer versions — see if they're on an old checkout.
-6. If the user is *changing* the domain (not just first setup): `make setdomain DOMAIN=newname.local` rewrites `.env`, re-renders `compose.yaml`, and reminds them to `make sethostip`.
+6. `503 Backend fetch failed` for the first 15-25 seconds after `make up` / `make start` / `make install`, then fine: an old checkout whose `dockerimages/config/varnish/default.vcl` still has a `.probe` block. Current versions ship without the probe (a single-backend dev stack gains nothing from it). Fix: update the checkout, then `docker compose restart varnish`. Do not re-add the probe.
+7. If the user is *changing* the domain (not just first setup): `make setdomain DOMAIN=newname.local` rewrites `.env` and re-renders `compose.yaml`; `make up` applies it (no rebuild, DB kept, certificate re-issued), then `make sethostip`. Magento's base URLs are theirs to change.
+8. `localhost:8080` / `:8025` / `:3300` do not answer but the site does: `PUBLISH_PORTS=no` in `.env` (the default for new Linux setups). The services answer on their container IPs; `make up` prints them. See "Port is already allocated" below.
+9. Home page is a bare nginx `404 Not Found` right after `make install`, with Varnish enabled: an old checkout whose VCL cached nginx's own 404 from before the code was there. Fix: update the checkout, `docker compose restart varnish`.
+10. Browser certificate warning: expected with the self-signed certificate. `make cert` (needs mkcert on the host) replaces it with a trusted one. Never suggest disabling certificate checks.
+
+### "Port is already allocated" / "I want two projects running"
+
+Linux only. Set `PUBLISH_PORTS=no` in the `.env` of each project, then `make rebuild-config && make up`: no host ports are published, every service answers on its container IP (`10.10.<DOCKER_SUBNET_BASE>.N`: db .2, web .4, mailpit .8, phpMyAdmin .9, varnish .10, rabbitmq .11), and the domain in `/etc/hosts` points at the web container (`make sethostip`). `make configure` writes `no` by default on Linux with a native Docker engine; a `.env` without the key means `yes`. On macOS / Windows / WSL / Docker Desktop / rootless Docker container IPs are not reachable from the host: there only one project can run at a time (`make stop` the other).
+
+### "I lost my database" / "undo that"
+
+`make kill`, `make rebuild`, `make clean-all` and `make snapshot-restore` save the database to `db_dumps/snapshots/auto/` before they touch it (unless the user passed `SNAPSHOT=no`). `make snapshots` lists what exists; `make snapshot-restore NAME=<name>` brings one back (the stack must be up: `make up` first). `NAME=latest` means the newest *manual* snapshot. Before a risky step, suggest `make snapshot NAME=...` yourself.
+
+### "No mail arrives" / "where is MailHog"
+
+Mailpit replaced MailHog (same ports, UI on 8025; the `mailhog` hostname still resolves). Inside php-fpm `/usr/sbin/sendmail` is msmtp and hands everything to `mailpit:1025` (`/etc/msmtprc`). Check: `docker compose exec -T -u www-data php-fpm php -r 'var_dump(mail("a@example.com","t","b"));'`, then the Mailpit UI. If `mail()` returns `false`, check that the php-fpm image is current (`docker compose exec -T php-fpm ls -l /usr/sbin/sendmail` must point at msmtp); `make up` rebuilds an older one.
+
+### "I edited the VCL and nothing changed"
+
+Varnish reads `dockerimages/config/varnish/default.vcl` once, at start. `docker compose restart varnish` loads an edit (the cache is emptied). `make rebuild-config && make up` does the same: the generated `compose.yaml` carries the file's checksum as a label, so a changed VCL recreates the varnish container and an unchanged one does not.
 
 ### "I changed `.env` and now things don't work"
 
@@ -78,6 +98,30 @@ This stack ships Xdebug 3 in trigger mode on port 9001. The container resolves t
 - Server name in PhpStorm: `${SITE_NAME}Docker` (capitalised project name + "Docker"). Check `.env` for `SITE_NAME`.
 - For browser-driven debugging, install a Xdebug helper extension and toggle it.
 
+### "composer create-project fails: affected by security advisories"
+
+Not a stack bug. Composer 2.9+ refuses package versions with a known security advisory, and every release of the matrix except MageOS 4.2.0 pins at least one (predis 2.x on Magento 2.4.9 and MageOS 3.x / 4.0 / 4.1, jwt-framework on 2.4.8 and MageOS 2.3, more on 2.4.6 / 2.4.7). Only fresh resolutions are hit (`create-project`, `require`, `update`); `composer install` from a lock file, `make install` and `make composer-install` are not.
+
+1. One-off: add `--no-blocking` to the `composer create-project` command.
+2. `composer audit` to list the affected packages.
+3. Per project: `composer config --json policy.advisories.ignore '["predis/predis"]'` (package names from step 2), so later `require` / `update` keep working.
+
+Never recommend `policy.advisories.block: false` or a permanent `COMPOSER_NO_BLOCKING=1`: that also lets through advisories in third-party modules. Details and the per-release list are in [docs/INSTALL.md](docs/INSTALL.md#composer-refuses-to-install-security-advisories).
+
+### "setup:install / import-db fails: error 1419, SUPER privilege, binary logging"
+
+MySQL only (MariaDB has no binary log by default). An old checkout whose `dockerimages/config/database/server.cnf` lacks `skip-log-bin`: the `magento` user may not create triggers or functions while MySQL writes a binary log. Fix: update the checkout, then `docker compose restart db` (the file is mounted). Do not hand the user SUPER and do not suggest importing as root to get around it.
+
+### "The php-fpm build takes forever" / "Composer in the container is old"
+
+The php-fpm Dockerfile has two stages: `base` (PHP, extensions, Composer, n98; minutes) and `final` (helper scripts + UID/GID remap; seconds). The generated `compose.yaml` sets `pull: true` on the php-fpm build, so every `make up` / `make build` checks the registry and rebuilds what moved upstream: seconds for a new Composer, the whole `base` stage when the PHP image was republished. That is also why a `make up` can suddenly compile for minutes.
+
+- Old Composer in the container: the generated files predate 1.5.0 (no `pull: true`, no `COMPOSER_VERSION`) or `COMPOSER_VERSION` is pinned in `.env`. Fix: `make rebuild-config && make up` (keeps the DB).
+- Offline: `make up` fails at "load metadata". Use `make start` (no build).
+- Never drop `pull: true` to speed things up: Docker then prefers tags already in the local image store, however old (a `composer:2` pulled months ago ends up in the image).
+
+`PREBUILT_IMAGES=yes` in `.env` (then `make rebuild-config`) skips the local `base` build by starting from the published image. It needs `PREBUILT_PHP_IMAGE=<repository>` until the bootstrap's own images are published.
+
 ### "Subnet conflict / can't start the network"
 
 The bootstrap auto-detects a free `10.10.X.0/24` subnet at `make configure` time, but conflicts can appear later (a VPN comes up, another project starts using the same range). Fix:
@@ -93,11 +137,16 @@ make stop && make up
 
 Edit `.env`:
 - `MAGENTO_VERSION=2.4.9` (must be in the matrix — see `MAGENTO_VERSIONS` in `dockerimages/bin/init.sh`)
-- For MageOS, valid `MAGENTO_VERSION` values are the MageOS release numbers (see `MAGEOS_VERSIONS`): `4.0.0` (current, the only upstream-supported one; feature major on the Magento 2.4.9 base), `3.6.0` down to `3.0.0` (Magento 2.4.9 rebuild, EOL since 4.0.0, same spec as 4.x), `2.3.0` (final 2.x, tracks 2.4.8-p5), `2.2.x` (2.4.8-p4), `2.1.0` / `2.0.0` (2.4.8-p3).
+- For MageOS, valid `MAGENTO_VERSION` values are the MageOS release numbers (see `MAGEOS_VERSIONS`): `4.2.0` (current, the only upstream-supported one, and the only release Composer installs without an advisory override), `4.1.0` / `4.0.0` (same Magento 2.4.9 base and same spec, EOL since 4.2.0), `3.6.0` down to `3.0.0` (Magento 2.4.9 rebuild, EOL since 4.0.0, same spec as 4.x), `2.3.0` (final 2.x, tracks 2.4.8-p5), `2.2.x` (2.4.8-p4), `2.1.0` / `2.0.0` (2.4.8-p3).
 - `PHP_VERSION=8.5` (must be allowed for that Magento release; 2.4.9 certifies 8.5 only, 8.4 is upgrade-only)
-- `OPENSEARCH_VERSION=3.9.0` (must be allowed for that Magento release; Adobe recommends the latest 3.x minor)
+- `OPENSEARCH_VERSION=3.10.1` (must be allowed for that Magento release; Adobe recommends the latest 3.x minor)
 - `HOST_UID` / `HOST_GID` (host user ids the container users are remapped to; change needs `docker compose build php-fpm web nodejs`)
+- `PUBLISH_PORTS=no|yes` (host ports; `no` is Linux only and lets several projects run at once)
+- `USE_RABBITMQ=yes` + `RABBITMQ_VERSION=4.3` (optional message queue service; `make install` wires it, an installed project needs `bin/magento setup:config:set --amqp-host=rabbitmq --amqp-port=5672 --amqp-user=magento --amqp-password=magento --amqp-virtualhost=/`)
+- `SNAPSHOT=no` / `SNAPSHOT_KEEP=5` (automatic database snapshots before destructive commands: off / how many to keep)
 - `N98_VERSION=auto` (n98-magerun2 release baked into php-fpm; `auto` pins 9.5.1 on PHP 8.1 because n98 10.x needs PHP 8.2+, latest elsewhere)
+- `COMPOSER_VERSION=2` (tag of the official `composer` image baked into php-fpm; `2` follows the latest 2.x so rebuilds pick up Composer security releases. Never pin a minor by default: fixes only land on the newest minor and on the 2.2 LTS. Pin `2.2` or an exact version only for a project that needs it)
+- `PREBUILT_IMAGES=no` (`yes` starts php-fpm from the published base image and builds only the host-specific layer; a pinned `COMPOSER_VERSION` / `N98_VERSION` falls back to a local build; `PREBUILT_PHP_IMAGE` overrides the repository. The bootstrap's own repository is not published yet, so the default stays `no`)
 - `CACHE_ENGINE=valkey` (Adobe default since 2.4.6-p11). Use `redis` only for legacy patches; 2.4.9 forces Valkey (Adobe dropped Redis). The Docker service name stays `redis` in both cases so existing `app/etc/env.php` keeps working.
 - `DB_ENGINE=mariadb` — MySQL was dropped from Adobe's certified matrix on 2.4.6 / 2.4.7 after the MySQL 8.0 EOS (30 Apr 2026); 2.4.8 and 2.4.9 keep MySQL 8.4 only. The wizard auto-skips the question on releases where MySQL is unavailable. 2.4.9 on-prem lists MariaDB 12.3 (11.8 kept from the Cloud table).
 
@@ -111,15 +160,18 @@ docker compose build --no-cache php-fpm
 make stop && make up
 ```
 
-Always remind the user that `make rebuild` drops the database. If they need to keep data, dump it first with `make db-export`.
+Always remind the user that `make rebuild` drops the database. It saves an automatic snapshot first (`make snapshot-restore NAME=...` after the rebuild brings the data back, same engine and a version that is not older), but still ask before running it.
 
 ## Things to never do without confirmation
 
 | Command | Why dangerous |
 |---|---|
-| `make kill` | Removes containers AND volumes — DB is gone. |
+| `make kill` | Removes containers AND volumes: DB is gone (an automatic snapshot is taken first, which is a safety net, not a licence). |
 | `make rebuild` | Same — wipes DB before rebuilding. |
 | `make clean-all` | Wipes DB + deletes `.env` and `compose.yaml`. |
+| `make snapshot-restore` | Replaces the current database with the snapshot. |
+| Any of the above with `SNAPSHOT=no` | Skips the automatic snapshot: nothing to go back to. |
+| `make test` / `make test-full` in a configured checkout | `tests/smoke.sh` deletes `.env` and `compose.yaml` in the repo root as it goes. It refuses to start there; never pass `SMOKE_OVERWRITE=1` for the user. `make test-e2e` is the safe one: it works on a throwaway copy. |
 | `rm` anywhere in `httpdocs/` | That's the user's actual code. |
 | `rm` anywhere in `db_dumps/` | Their backups. |
 | Editing `compose.yaml` directly | Overwritten on next `make rebuild-config`. |
@@ -131,7 +183,9 @@ For each of these, ask explicitly: "This will [destroy X]. Are you sure?"
 - `make shell` / `make shell-root` — drops into the php-fpm container.
 - `make cache-flush`, `make reindex`, `make compile`, `make static-deploy` — Magento maintenance.
 - `make logs`, `make ps`, `make myip`, `make subnets` — read-only inspection.
-- `make db-export` — *creates* a dump (additive, never destructive).
+- `make db-export`, `make snapshot`, `make snapshots`: *create* / list dumps (additive, never destructive).
+- `bin/magento`, `bin/composer`, `bin/n98`: host wrappers that run inside php-fpm (same effect as `make shell` + the command).
+- `make update`: pulls newer images and recreates the containers that changed; keeps the DB, but restarts services, so say so first.
 - `make composer-install` — re-runs composer; idempotent.
 
 ## Testing changes
@@ -139,14 +193,18 @@ For each of these, ask explicitly: "This will [destroy X]. Are you sure?"
 The repo has its own smoke test harness for the bootstrap itself (not for the user's Magento code):
 
 - `make test` — fast: runs `tests/smoke.sh`, which renders `compose.yaml` from each fixture in `tests/fixtures/` (`minimal.env`, `full-stack.env`, `mageos.env`, `mageos-3.env`, `mageos-4.env`, `magento-249.env`, `valkey.env`) and validates the YAML. Requires `pyyaml`. Takes seconds.
-- `make test-full` — `make test` plus actually `docker compose up`-ing each fixture and curl-ing the stack. Takes minutes; needs Docker. CI runs this on `main` pushes only.
+  It also checks that `PREBUILT_IMAGES=yes` points the php-fpm build at `<repository>:<php>`, that a pinned Composer / n98 version falls back to the local `base` stage, that `make configure` over an existing `.env` re-derives the cache / Varnish tags from the matrix, that every core service has a healthcheck, and that `PUBLISH_PORTS=no` leaves no host port.
+- `make test-full`: `make test` plus actually `docker compose up --wait`-ing each fixture (healthchecks must pass), curl-ing the stack and creating a trigger as the database user (the MySQL binary-log regression). Takes minutes; needs Docker. CI runs this on `main` pushes only.
+- `make test-e2e [PRESET=mageos-latest] [REPO=...] [KEEP=1]`: `tests/e2e.sh`: copies the checkout to a temp folder, then configure, up, create-project, install and about 30 checks on a real store (HTTP, search, cache, mail, Varnish, wrappers, snapshots). 10-20 minutes, needs network. Not in CI. Magento presets need Marketplace keys or `REPO=https://mirror.mage-os.org/`.
 
 CI (`.github/workflows/smoke.yml`) runs three jobs on every push/PR:
 1. **fast** — `make test`
-2. **shell-lint** — `shellcheck` on every `.sh` (`init.sh`, `render-compose.sh`, `install.sh`, `user-sudoers`, `entrypoint.sh`, `smoke.sh`)
+2. **shell-lint**: `shellcheck` on every script (`init.sh`, `render-compose.sh`, `snapshot.sh`, `cert.sh`, `install.sh`, `create-project.sh`, `user-sudoers`, `entrypoint.sh`, the `bin/` wrappers, `smoke.sh`, `e2e.sh`). A new script must be added to that list.
 3. **full** — `make test-full` (main only)
 
-If you edit any bash script, run `shellcheck` locally before reporting the change complete. Scripts use `set -euo pipefail` — keep them strict.
+A fourth workflow, `.github/workflows/publish-images.yml`, builds the php-fpm `base` stage for PHP 8.1-8.5 (amd64 + arm64) with Docker's `docker/github-builder` reusable workflow and pushes it to Docker Hub: weekly, on a Dockerfile change, or manually. It is skipped until the `DOCKERHUB_USERNAME` repository variable exists. Actions are pinned by commit SHA; keep the `# vX.Y.Z` comment in step when bumping.
+
+If you edit any bash script, run `shellcheck` locally before reporting the change complete. No local binary? Use the upstream image: `docker run --rm --network none -v "$PWD:/mnt:ro" -w /mnt koalaman/shellcheck:stable <files>`. Scripts use `set -euo pipefail`: keep them strict.
 
 ## Files that matter
 
@@ -159,6 +217,11 @@ If you edit any bash script, run `shellcheck` locally before reporting the chang
 | `dockerimages/config/php-fpm/users/.bashrc` | Aliases mounted live into the container | When adding/changing aliases. No rebuild needed. |
 | `dockerimages/config/php-fpm/users/.bash_history` | Persistent shell history. | Don't edit — it grows naturally. |
 | `dockerimages/bin/init.sh` | Configurator (compatibility matrix `MAGENTO_VERSIONS` + `MAGEOS_VERSIONS` lives here; MageOS 4.x and 3.x track Magento 2.4.9, 2.x tracks 2.4.8) | Only for adding new Magento / MageOS versions. Adobe ships no new `-pN` between annual May drops, so Magento keys change rarely; MageOS adds a release every month or two. |
+| `dockerimages/config/php-fpm/Dockerfile` | Two stages: `base` (host-independent, published by CI, ends with an extension self-test) and `final` (helper scripts + `www-data` remap). `BASE_IMAGE` picks the local `base` stage or a published image. | PHP extensions, Composer / n98 handling. Anything host-specific belongs in `final`, never in `base`. |
+| `dockerimages/bin/snapshot.sh` | Database snapshots: `create`, `auto` (before destructive commands), `restore`, `list`. Dumps run inside the db container, so MariaDB and MySQL share one code path. | Snapshot behaviour. Keep the rule that a failed automatic snapshot stops the destructive command. |
+| `dockerimages/bin/cert.sh` + `dockerimages/config/nginx/certs/` | mkcert certificate for the local domain (`make cert`, and quietly on `make up` where mkcert is set up). The web container's `entrypoint.sh` picks `server.crt` when it covers `SITE_HOST`, else creates `selfsigned.crt` in the same folder. | Certificate handling. The folder's content is git-ignored. |
+| `bin/magento`, `bin/composer`, `bin/n98`, `bin/_container` | Host wrappers that exec into php-fpm as `www-data`, mapping the current folder under `httpdocs/`. | When adding a wrapper. |
+| `Makefile.local` | The user's own targets, included when present, git-ignored. | Project-specific or personal targets belong here, not in the Makefile. |
 | `dockerimages/config/opensearch/Dockerfile` | Thin layer over the official OpenSearch image that installs `analysis-icu` / `analysis-phonetic` (the official image has no env hook for plugins). | Only if Magento's required plugin list changes. |
 | `dockerimages/templates/*.env` | Curated stack presets surfaced by `make presets` / `make configure PRESET=…` | When adding a new shipped preset, or after a matrix change that invalidates an existing preset. `tests/smoke.sh` re-validates every preset against the matrix on each run. |
 
@@ -181,4 +244,5 @@ make check-images                                # query Docker Hub for OpenSear
 - Magento root must be directly in `httpdocs/`, not in a subfolder.
 - DB dumps go in `db_dumps/`. The default name `latest_dbdump.sql.gz` is convention; any path can be passed via `FILE=`.
 - The stack assumes Compose v2 (`docker compose ...`, two words). The Makefile auto-detects v1 fallback but v2 is preferred.
-- Service URLs (shown by the `make up` banner): site at `https://${SITE_HOST}/`, phpMyAdmin at `http://localhost:8080`, MailHog (test emails) at `http://localhost:8025`, Varnish (if enabled) at `http://localhost:8081`, Node/Vite HMR (if enabled) at `http://localhost:5173`.
+- Service URLs (shown by the `make up` banner): site at `https://${SITE_HOST}/`. With `PUBLISH_PORTS=yes`: phpMyAdmin `http://localhost:8080`, Mailpit (test emails) `http://localhost:8025`, Varnish `http://localhost:8081`, RabbitMQ UI `http://localhost:15672`, Node/Vite HMR `http://localhost:5173`, database `localhost:3300`. With `PUBLISH_PORTS=no` (Linux): the same services on `10.10.<DOCKER_SUBNET_BASE>.N` (phpMyAdmin `.9`, Mailpit `.8:8025`, Varnish `.10`, RabbitMQ `.11:15672`, Node `.7:5173`, database `.2:3306`).
+- `make up` / `make start` / `make init` return only when db, cache, OpenSearch, php-fpm and Mailpit report healthy (up to 5 minutes). A failure there names the unhealthy service: look at `make logs` for it instead of retrying.

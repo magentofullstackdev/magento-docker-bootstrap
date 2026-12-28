@@ -9,7 +9,7 @@ You have three paths, all driven from the Makefile:
 
 | Goal | Command | Prerequisite |
 |---|---|---|
-| Fresh Magento install | `make install` | `httpdocs/` contains `composer.json` (e.g. after `composer create-project`) |
+| Fresh Magento / MageOS install | `make create-project`, then `make install` | `httpdocs/` is empty |
 | Existing project, no DB | `make composer-install` | code already in `httpdocs/`, no DB needed |
 | Existing project + DB dump | `make import-db` | `db_dumps/latest_dbdump.sql.gz` present |
 
@@ -20,57 +20,50 @@ The three scenarios below show, step by step, how to get to that state.
 
 ### Scenario A — fresh Magento Open Source / Adobe Commerce install
 
-You have nothing yet and want to start from scratch. Both Magento Open Source and Adobe Commerce (on-premise or Cloud) install the same way — only the `composer create-project` package name differs.
+You have nothing yet and want to start from scratch.
 
 ```bash
 make configure       # answer the questions, pick the Magento version
 make init            # build images and start containers (first run only)
-make shell           # drop into the php-fpm container as www-data
-```
-
-Now you're inside the container, in `/var/www/html` (which is your `httpdocs/` from the host). Pick **one** of the two commands below, depending on which flavor you want:
-
-```bash
-# Magento Open Source
-composer create-project --repository-url=https://repo.magento.com/ \
-    magento/project-community-edition .
-
-# OR — Adobe Commerce (on-premise or Cloud codebase)
-composer create-project --repository-url=https://repo.magento.com/ \
-    magento/project-enterprise-edition .
-```
-
-The `.` at the end installs straight into `/var/www/html`. Files land owned by your host user: `www-data` inside the container carries your `HOST_UID` / `HOST_GID` from `.env`, so you can edit them from the host or the container alike.
-
-Composer will ask for your **public key** and **private key** — these come from your account at [https://commercemarketplace.adobe.com](https://commercemarketplace.adobe.com/customer/accessKeys/) (free signup, then go to *My Profile -> Marketplace -> Access Keys -> Create A New Access Key*). The public key is your username, the private key is your password.
-
-When prompted, accept the offer to save the credentials — they land in `/var/www/.composer/auth.json` (persisted across container recreations via the `magento-composer-cache` volume).
-
-> **Heads-up — auth.json copy step.** After `composer create-project` completes, subsequent `composer require` / `composer update` runs from `/var/www/html` may still prompt for the same credentials, because some Composer code paths only look at a project-local `auth.json`. The one-time fix, still inside the container:
->
-> ```bash
-> cd /var/www/html
-> cp ../.composer/auth.json .
-> ```
->
-> This copies the saved credentials into the project root. Composer picks them up on every subsequent invocation, no more prompts. The file is git-ignored by Magento's default `.gitignore`, but double-check before committing.
-
-Wait for `composer create-project` to finish (5–15 minutes), then leave the container:
-
-```bash
-exit
-```
-
-Back on the host, finish the installation:
-
-```bash
+make create-project  # download Magento into httpdocs/
 make install         # runs setup:install with the values from .env
 make sethostip
 ```
 
 Open `https://<your-domain>` and you're done.
 
-For more on the `composer create-project` step itself, see Adobe's official guide: [Install Adobe Commerce / Magento Open Source via Composer](https://experienceleague.adobe.com/en/docs/commerce-operations/installation-guide/composer).
+`make create-project` takes the repository, the package and the version from your configuration. For Magento that is `magento/project-community-edition` from `repo.magento.com`, at the newest patch of the release line you picked (`2.4.8` installs `2.4.8-p5`). Each part can be replaced on the command line:
+
+```bash
+make create-project PACKAGE=magento/project-enterprise-edition    # Adobe Commerce (on-premise or Cloud codebase)
+make create-project VERSION=2.4.8-p3                              # one exact patch
+make create-project REPO=https://mirror.mage-os.org/              # Magento Open Source without Marketplace keys
+```
+
+The download takes 5-15 minutes the first time; later projects reuse the shared Composer cache. Files land owned by your host user: `www-data` inside the container carries your `HOST_UID` / `HOST_GID` from `.env`, so you can edit them from the host or the container alike.
+
+**Marketplace keys.** `repo.magento.com` asks for a username and a password: your **public key** and **private key** from [https://commercemarketplace.adobe.com](https://commercemarketplace.adobe.com/customer/accessKeys/) (free signup, then *My Profile -> Marketplace -> Access Keys -> Create A New Access Key*). When prompted, accept the offer to save the credentials: they land in `/var/www/.composer/auth.json`, on the `magento-composer-cache` volume that every project on this machine shares, so you type them once. The Mage-OS mirror in the last example above serves the same Magento Open Source packages without keys.
+
+> **Heads-up: auth.json copy step.** Later `composer require` / `composer update` runs may still prompt for the same credentials, because some Composer code paths only look at a project-local `auth.json`. The one-time fix, inside the container (`make shell`):
+>
+> ```bash
+> cd /var/www/html
+> cp ../.composer/auth.json .
+> ```
+>
+> The file is git-ignored by Magento's default `.gitignore`, but double-check before committing.
+
+**Security advisories.** Composer refuses packages with a known security advisory, and every Magento release pins at least one. `make create-project` deals with it: it lists the affected packages and exempts exactly those in the new project's `composer.json`, so `composer require` and `composer update` keep working. What that means and when to remove it is in [Composer refuses to install: security advisories](#composer-refuses-to-install-security-advisories).
+
+**By hand.** The same thing without the helper, inside the container (`make shell`), if you want full control over the Composer command:
+
+```bash
+rm -f .gitkeep       # Composer only installs into an empty directory
+composer create-project --no-blocking --repository-url=https://repo.magento.com/ \
+    magento/project-community-edition .
+```
+
+then continue with step 2 of the advisories section. For more on the `composer create-project` step itself, see Adobe's official guide: [Install Adobe Commerce / Magento Open Source via Composer](https://experienceleague.adobe.com/en/docs/commerce-operations/installation-guide/composer).
 
 ### Scenario B — fresh MageOS install
 
@@ -79,27 +72,18 @@ Same as Scenario A but using the open MageOS distribution, which doesn't require
 ```bash
 make configure       # at the "platform" question, choose MageOS
 make init
-make shell
-```
-
-Inside the container:
-
-```bash
-composer create-project --repository-url=https://repo.mage-os.org/ \
-    mage-os/project-community-edition .
-exit
-```
-
-> Without a version constraint Composer resolves the newest MageOS release (4.0.0 at the time of writing, built on Magento 2.4.9). MageOS only patches its latest branch, so that is the version you want for a new project. Append `:2.3.0` to the package name only if you need the final Magento 2.4.8-based line, and pick the matching `MAGENTO_VERSION` in `make configure` either way. Note that Adobe now ships monthly isolated security patches instead of new `-pN` releases; MageOS 3.1.0+ and 4.x bundle them for you.
-
-The `.` at the end installs straight into `/var/www/html`.
-
-Back on the host:
-
-```bash
+make create-project  # mage-os/project-community-edition from repo.mage-os.org
 make install
 make sethostip
 ```
+
+`make create-project` installs exactly the MageOS release you picked in `make configure` (`MAGENTO_VERSION` in `.env`), so the code and the stack around it always match.
+
+> Pick the newest release (4.2.0 at the time of writing, built on Magento 2.4.9) for a new project: MageOS only patches its latest branch. Choose `2.3.0` only if you need the final Magento 2.4.8-based line. Note that Adobe now ships monthly isolated security patches instead of new `-pN` releases; MageOS 3.1.0+ and 4.x bundle them for you.
+
+> MageOS 4.2.0 needs no advisory exemption. An older release (4.1.0, 4.0.0, 3.x, 2.x) pins dependencies with security advisories; `make create-project` exempts exactly those, see [Composer refuses to install: security advisories](#composer-refuses-to-install-security-advisories).
+
+By hand, inside the container (`make shell`): `rm -f .gitkeep`, then `composer create-project --repository-url=https://repo.mage-os.org/ mage-os/project-community-edition .` (without a version Composer takes the newest release).
 
 Done. See the official guide for more options (e.g. nightly builds, edge releases): [MageOS Installation](https://mage-os.org/get-started/installation/).
 
@@ -156,6 +140,65 @@ make sethostip
 ```
 
 You're up.
+
+---
+
+## Composer refuses to install: security advisories
+
+Composer 2.9 and later refuse to resolve a package version that has a known security advisory. The php-fpm image ships the current Composer 2.x, so this applies here. Every release of the matrix except MageOS 4.2.0 pins at least one such dependency, and a plain `composer create-project` ends with:
+
+```
+... found predis/predis[v2.0.0, ..., v2.4.1] but these were not loaded, because they are
+affected by security advisories ("PKSA-...").
+```
+
+That is Composer doing its job, not a fault in the stack. Only fresh resolutions are affected (`create-project`, `require`, `update`). `composer install` from an existing `composer.lock` (Scenario C, `make composer-install`, `make install`) is never blocked.
+
+State on 28 December 2026 (run `composer audit` for today's list, it grows over time):
+
+| Release | Pinned dependencies with advisories |
+|---|---|
+| MageOS 4.2.0 | none |
+| Magento 2.4.9, MageOS 3.x, 4.0.0, 4.1.0 | `predis/predis` |
+| Magento 2.4.8-p5, MageOS 2.3.0 | `web-token/jwt-framework` |
+| Magento 2.4.7-p10 | `league/flysystem`, `symfony/http-kernel`, `web-token/jwt-framework` |
+| Magento 2.4.6-p15 | `laminas/laminas-diactoros`, `league/flysystem`, `spomky-labs/otphp`, `symfony/error-handler`, `symfony/http-client`, `symfony/http-kernel`, `web-token/jwt-framework` |
+| Magento 2.4.6-p15 on PHP 8.1 | the seven above plus `laminas/laminas-db`, `laminas/laminas-filter`, `laminas/laminas-session` (PHP 8.1 locks older versions) |
+
+**`make create-project` does the three steps below for you**: it resolves once without the block, asks `composer audit` which packages are affected, and writes exactly those names to `config.policy.advisories.ignore` in the new project's `composer.json`. It prints the list when it does. The rest of this section is what happens underneath, and what to do in a project that was not created that way.
+
+To install one of these releases by hand, inside the container (`make shell`):
+
+```bash
+# 1. One-off: let this create-project through.
+composer create-project --no-blocking --repository-url=https://repo.magento.com/ \
+    magento/project-community-edition:2.4.9 .
+
+# 2. See which packages are affected, and by what.
+composer audit
+
+# 3. Keep `composer require` / `composer update` working in this project:
+#    ignore the advisories of the packages Magento itself pins, nothing else.
+#    (Example for 2.4.9. Take the package names from step 2 or the table.)
+composer config --json policy.advisories.ignore '["predis/predis"]'
+```
+
+On the older releases the list is long. Straight after `create-project`, before you add modules of your own, the flagged packages are exactly the ones Magento pins, so you can let `composer audit` write the list:
+
+```bash
+composer config --json policy.advisories.ignore "$(composer audit --locked --format=json \
+    | php -r 'echo json_encode(array_keys(json_decode(stream_get_contents(STDIN), true)["advisories"] ?? []), JSON_UNESCAPED_SLASHES);')"
+```
+
+Do not repeat that later as a routine: on a project with third-party modules it would wave their advisories through as well.
+
+Step 3 writes into the project's own `composer.json`, so it travels with the project and applies to your teammates and CI as well. `composer audit` keeps listing the ignored advisories, so they do not disappear from view.
+
+Things to keep in mind:
+
+- **Do not switch blocking off globally.** `policy.advisories.block: false`, `COMPOSER_NO_BLOCKING=1` in the environment or a blanket `--no-blocking` habit also let through advisories in every third-party module you add later. The scoped ignore above keeps the protection for everything else.
+- **Check whether the advisory reaches you.** For `predis/predis` on 2.4.9: three advisories of low / medium severity (client options, TLS on discovered cluster nodes, `MONITOR` parsing), all fixed in Predis 3.8.2 while Magento 2.4.9 requires `^2.0`. Magento's cache layer uses the phpredis extension when it is loaded and falls back to Predis only without it (`SymfonyAdapterProvider`), and this image ships phpredis, so that code is not on the request path here. For the other packages, read the advisory (`composer audit` links it) and Adobe's security bulletins before you ship.
+- **The real fix is upstream.** MageOS 4.2.0 moved to Predis 3 and needs no override. If you are free to choose, start new projects there. For Adobe releases, watch for the isolated patch or the next `-pN` that lifts the constraint, then remove the ignore.
 
 ---
 

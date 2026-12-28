@@ -13,7 +13,7 @@ jobs:
     name: Fast smoke (configure + render + validate YAML)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install pyyaml
         run: pip install --user pyyaml
@@ -25,12 +25,17 @@ jobs:
     name: Shell lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Run shellcheck
         run: |
           shellcheck dockerimages/bin/init.sh \
                      dockerimages/bin/render-compose.sh \
+                     dockerimages/bin/snapshot.sh \
+                     dockerimages/bin/cert.sh \
+                     dockerimages/config/php-fpm/bin/create-project.sh \
+                     bin/_container bin/magento bin/composer bin/n98 \
+                     tests/e2e.sh \
                      dockerimages/config/php-fpm/bin/install.sh \
                      dockerimages/config/php-fpm/bin/user-sudoers \
                      dockerimages/config/nginx/entrypoint.sh \
@@ -45,7 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     needs: [fast]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install pyyaml
         run: pip install --user pyyaml

@@ -100,9 +100,12 @@ subnet_in_use() {
         if grep -q "^${needle}" <<<"$used"; then return 0; fi
     fi
 
-    # Check host routes (catches VPNs, physical LAN, etc.)
+    # Check host routes (catches VPNs, physical LAN, etc.). Process
+    # substitution, not a pipe: under pipefail `grep -q` can exit before
+    # `ip route` finishes writing, and the resulting SIGPIPE would turn a
+    # match into "subnet free".
     if command -v ip >/dev/null 2>&1; then
-        if ip route 2>/dev/null | grep -q "^${needle}0/24"; then return 0; fi
+        if grep -q "^${needle}0/24" < <(ip route 2>/dev/null); then return 0; fi
     fi
 
     return 1
@@ -145,7 +148,12 @@ pick_subnet() {
 #   opensearch                : space-separated OpenSearch versions (uses
 #                               opensearchproject/opensearch images)
 #   opensearch_recommended    : default OpenSearch version
-#   composer                  : "1" or "2"
+#   composer                  : tag of the official composer image baked
+#                               into php-fpm (composer:TAG). "2" tracks the
+#                               latest 2.x: security fixes only land on the
+#                               newest minor (and the 2.2 LTS), so a pinned
+#                               minor goes stale as soon as the next one
+#                               ships. Becomes COMPOSER_VERSION in .env.
 #   redis                     : Redis tag for redis:TAG-alpine.
 #                               Absent on 2.4.9 - Adobe drops Redis support
 #                               entirely there in favour of Valkey.
@@ -168,14 +176,15 @@ pick_subnet() {
 # can switch back via CACHE_ENGINE=redis in .env.
 # ------------------------------------------------------------------------
 # OpenSearch / Varnish ranges follow Adobe's per-patch tables (checked
-# against the on-prem system-requirements page on 2026-10-05):
+# against the on-prem system-requirements page on 2026-12-28, unchanged
+# since August):
 #   - 2.4.6-p15: OS 2.19/3, Varnish 8
 #   - 2.4.7-p10: OS 2.19/3, Varnish 8
 #   - 2.4.8-p5:  OS 3,      Varnish 8 (2.19 kept here for p4 and earlier)
 #   - 2.4.9:     OS 3 only, Varnish 8
 # Adobe lists OpenSearch by major version only and recommends "the latest
 # minor release", so each entry offers the first 3.x tag (3.0.0, kept so
-# existing .env files keep validating) and the current latest (3.9.0).
+# existing .env files keep validating) and the current latest (3.10.1).
 # The analysis-icu / analysis-phonetic plugins Magento needs are baked in
 # by dockerimages/config/opensearch/Dockerfile (build layer over the
 # official image, version taken from OPENSEARCH_VERSION).
@@ -195,10 +204,10 @@ pick_subnet() {
 # Docker image is frozen at 8.1.34 (PHP 8.1 is EOL) and n98-magerun2 10.x
 # needs PHP 8.2+, so the php-fpm Dockerfile pins n98 9.5.1 on PHP 8.1.
 declare -A MAGENTO_VERSIONS=(
-    [2.4.6]="php=8.1 8.2|recommended=8.2|mariadb=10.11|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=2.19.7|composer=2|redis=7.0|valkey=8.1|valkey_recommended=8.1|varnish=8"
-    [2.4.7]="php=8.2 8.3|recommended=8.3|mariadb=10.11 11.8|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=2.19.7|composer=2|redis=7.2|valkey=8.1|valkey_recommended=8.1|varnish=8"
-    [2.4.8]="php=8.3 8.4|recommended=8.4|mariadb=11.4 11.8|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=8"
-    [2.4.9]="php=8.4 8.5|recommended=8.5|mariadb=11.8 12.3|mysql=8.4|opensearch=3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|valkey=9|valkey_recommended=9|varnish=8"
+    [2.4.6]="php=8.1 8.2|recommended=8.2|mariadb=10.11|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=2.19.9|composer=2|redis=7.0|valkey=8.1|valkey_recommended=8.1|varnish=8"
+    [2.4.7]="php=8.2 8.3|recommended=8.3|mariadb=10.11 11.8|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=2.19.9|composer=2|redis=7.2|valkey=8.1|valkey_recommended=8.1|varnish=8"
+    [2.4.8]="php=8.3 8.4|recommended=8.4|mariadb=11.4 11.8|mysql=8.4|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=8"
+    [2.4.9]="php=8.4 8.5|recommended=8.5|mariadb=11.8 12.3|mysql=8.4|opensearch=3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|valkey=9|valkey_recommended=9|varnish=8"
 )
 
 # MageOS is API-compatible with Magento Open Source - same matrix shape.
@@ -208,36 +217,44 @@ declare -A MAGENTO_VERSIONS=(
 #     passkey login, product feeds, all off by default). Upstream states
 #     "no infrastructure changes": PHP 8.3-8.5, same ext-* list, same DB /
 #     search / cache / Varnish requirements as 3.x, so it shares the spec.
+#     4.1.0 (1 Dec 2026) and 4.2.0 (14 Dec 2026) are maintenance releases
+#     with no change to the requirements. 4.2.0 moves to predis 3 and is
+#     the only release in this file that Composer 2.9+ installs without
+#     an advisory override (see docs/INSTALL.md).
 #   - 3.x (3.0.0 .. 3.6.0, May-Oct 2026) is the rebuild of Magento 2.4.9.
 #     3.1.0+ fold in Adobe's monthly isolated patches; 3.5.0 carries the
 #     APSB26-146 hotfix, 3.6.0 the APSB26-153 one. The certified stack did
 #     not change across 3.x, so every 3.x key shares one spec.
 #   - 2.3.0 is the final 2.x release (Magento 2.4.8-p5); the 2.2.x line
 #     tracks 2.4.8-p4, and 2.1 / 2.0 track 2.4.8-p3.
-# MageOS patches only the latest branch: with 4.0.0 the whole 3.x line
-# reached end of life. The older rows stay for projects pinned to them.
+# MageOS patches only the latest release: with 4.0.0 the whole 3.x line
+# reached end of life, and 4.2.0 did the same to 4.0.0 / 4.1.0. The older
+# rows stay for projects pinned to them.
 # The compatibility matrix below mirrors the official MageOS one at
 # https://mage-os.org/get-started/system-requirements/ (3.x / 4.x: PHP
 # 8.3-8.5 with upstream CI on 8.4, MariaDB 11.4+ with 12.3 recommended,
 # MySQL 8.4, OpenSearch 2/3 with 3 recommended, Valkey 8 recommended with
-# Redis 7.2+ still allowed, Varnish 7.7, Composer 2.10.2). Varnish stays
+# Redis 7.2+ still allowed, Varnish 7.7, Composer 2.10.2 on the page while
+# upstream CI runs the current 2.11.x). Varnish stays
 # 7.7 across MageOS (upstream has not certified 8). The 2.x rows keep PHP
 # 8.3-8.4 (8.2 dropped from the MageOS docs in May 2026) and MySQL 8.4 only.
 declare -A MAGEOS_VERSIONS=(
-    [4.0.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.6.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.5.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.4.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.3.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.2.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.1.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [3.0.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.7 3.0.0 3.9.0|opensearch_recommended=3.9.0|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [2.3.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.7 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [2.2.2]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.7 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [2.2.1]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.7 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [2.2.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.7 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
-    [2.1.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4|mysql=8.4|opensearch=2.19.7|opensearch_recommended=2.19.7|composer=2|redis=7.4|valkey=8.0|valkey_recommended=8.0|varnish=7.6"
-    [2.0.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4|mysql=8.4|opensearch=2.19.7|opensearch_recommended=2.19.7|composer=2|redis=7.4|valkey=8.0|valkey_recommended=8.0|varnish=7.6"
+    [4.2.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [4.1.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [4.0.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.6.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.5.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.4.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.3.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.2.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.1.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [3.0.0]="php=8.3 8.4 8.5|recommended=8.4|mariadb=11.4 11.8 12.3|mysql=8.4|opensearch=2.19.9 3.0.0 3.10.1|opensearch_recommended=3.10.1|composer=2|redis=8.2|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [2.3.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.9 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [2.2.2]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.9 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [2.2.1]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.9 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [2.2.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4 11.8|mysql=8.4|opensearch=2.19.9 3.0.0|opensearch_recommended=3.0.0|composer=2|redis=7.4|valkey=8.1|valkey_recommended=8.1|varnish=7.7"
+    [2.1.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4|mysql=8.4|opensearch=2.19.9|opensearch_recommended=2.19.9|composer=2|redis=7.4|valkey=8.0|valkey_recommended=8.0|varnish=7.6"
+    [2.0.0]="php=8.3 8.4|recommended=8.4|mariadb=10.6 10.11 11.4|mysql=8.4|opensearch=2.19.9|opensearch_recommended=2.19.9|composer=2|redis=7.4|valkey=8.0|valkey_recommended=8.0|varnish=7.6"
 )
 
 # Helper: parse "k1=v1|k2=v2" into associative array `OUT`
@@ -706,6 +723,56 @@ REDIS_VERSION="${REDIS_VERSION:-${SPEC[redis]:-}}"
 VALKEY_VERSION="${VALKEY_VERSION:-${SPEC[valkey_recommended]:-${SPEC[valkey]:-}}}"
 VARNISH_VERSION="${VARNISH_VERSION:-${SPEC[varnish]}}"
 
+# Composer image tag for the php-fpm build, from the same per-release spec
+# (an explicit COMPOSER_VERSION wins, e.g. to pin the 2.2 LTS line).
+COMPOSER_VERSION="${COMPOSER_VERSION:-${SPEC[composer]:-2}}"
+
+# php-fpm image source: "yes" starts from the published base image and
+# only builds the host-specific layer, "no" builds everything locally.
+# render-compose.sh decides the actual base (a pinned Composer or n98
+# version always means a local build).
+case "${PREBUILT_IMAGES:-no}" in y|yes|Y|YES|true|1) PREBUILT_IMAGES=yes ;; *) PREBUILT_IMAGES=no ;; esac
+if [[ "$PREBUILT_IMAGES" == "yes" ]]; then
+    PHP_IMAGE_SUMMARY="prebuilt base + local user layer"
+else
+    PHP_IMAGE_SUMMARY="built locally"
+fi
+
+# Optional RabbitMQ service for Magento's message queues. Not a wizard
+# question: set USE_RABBITMQ=yes on the command line, in the answers file
+# or in .env. Adobe lists RabbitMQ 4.3 for the current patch of every
+# supported line (2.4.6-p15, 2.4.7-p10, 2.4.8-p5, 2.4.9; system
+# requirements page of 13 Oct 2026).
+case "${USE_RABBITMQ:-no}" in y|yes|Y|YES|true|1) USE_RABBITMQ=yes ;; *) USE_RABBITMQ=no ;; esac
+RABBITMQ_VERSION="${RABBITMQ_VERSION:-4.3}"
+
+# Host ports. With a native Docker engine on Linux the host reaches every
+# container on its own IP (10.10.X.N), so nothing has to be published:
+# several projects run side by side and no service listens on the LAN.
+# Docker Desktop, WSL and rootless Docker cannot route to container IPs;
+# the docker0 bridge on the host is the sign of a native engine. Those, and
+# macOS / Windows, keep publishing on localhost. An explicit PUBLISH_PORTS
+# (command line, answers file, existing .env) wins on Linux.
+default_publish_ports() {
+    if [[ "$HOST_OS" == "linux" && -d /sys/class/net/docker0 ]] \
+            && ! grep -qi microsoft /proc/version 2>/dev/null; then
+        echo "no"
+    else
+        echo "yes"
+    fi
+}
+case "${PUBLISH_PORTS:-}" in
+    n|no|N|NO|false|0)  PUBLISH_PORTS=no ;;
+    y|yes|Y|YES|true|1) PUBLISH_PORTS=yes ;;
+    *)                  PUBLISH_PORTS="$(default_publish_ports)" ;;
+esac
+if [[ "$HOST_OS" != "linux" ]]; then PUBLISH_PORTS=yes; fi
+if [[ "$PUBLISH_PORTS" == "no" ]]; then
+    PORTS_SUMMARY="not published: services answer on 10.10.${SUBNET_BASE}.N (PUBLISH_PORTS=yes for localhost)"
+else
+    PORTS_SUMMARY="published on localhost"
+fi
+
 # Pick the cache summary line based on the engine actually selected, so the
 # user sees the exact image tag the renderer will use.
 if [[ "$CACHE_ENGINE" == "valkey" ]]; then
@@ -724,11 +791,14 @@ ${C_BOLD}─── Summary ─────────────────�
   Local domain      : ${C_GREEN}${SITE_HOST}${C_RESET}
   Platform          : ${C_GREEN}${FLAVOUR} ${MAGENTO_VERSION}${C_RESET}
   PHP               : ${C_GREEN}${PHP_VERSION}${C_RESET}
+  php-fpm image     : ${C_GREEN}${PHP_IMAGE_SUMMARY} (composer:${COMPOSER_VERSION})${C_RESET}
   Database          : ${C_GREEN}${DB_ENGINE}:${DB_VERSION}${C_RESET}
   OpenSearch        : ${C_GREEN}opensearchproject/opensearch:${OPENSEARCH_VERSION}${C_RESET}
   Cache (${CACHE_ENGINE})    : ${C_GREEN}${CACHE_SUMMARY}${C_RESET}
   Varnish           : ${C_GREEN}${USE_VARNISH}$([[ "$USE_VARNISH" == "yes" ]] && echo " (varnish:${VARNISH_VERSION})")${C_RESET}
   Node.js           : ${C_GREEN}${USE_NODE}${C_RESET}
+  RabbitMQ          : ${C_GREEN}${USE_RABBITMQ}$([[ "$USE_RABBITMQ" == "yes" ]] && echo " (rabbitmq:${RABBITMQ_VERSION})")${C_RESET}
+  Host ports        : ${C_GREEN}${PORTS_SUMMARY}${C_RESET}
   Static IPs        : ${C_GREEN}$([[ "$HOST_OS" == "linux" ]] && echo "yes (10.10.${SUBNET_BASE}.0/24)" || echo no)${C_RESET}
   Container user    : ${C_GREEN}www-data as ${HOST_UID}:${HOST_GID} (your host ids)${C_RESET}
 ${C_BOLD}──────────────────────────────────────────────────────${C_RESET}
@@ -782,10 +852,37 @@ VARNISH_VERSION=${VARNISH_VERSION}
 # Set an explicit version (e.g. 9.5.1) to pin, then rebuild php-fpm.
 N98_VERSION=${N98_VERSION:-auto}
 
+# Composer image tag baked into the php-fpm image (composer:TAG). "2"
+# tracks the latest 2.x release, so every rebuild picks up Composer
+# security fixes. Pin it (2.2 for the LTS line, or an exact 2.11.4) only
+# when a project needs it, then rebuild php-fpm.
+COMPOSER_VERSION=${COMPOSER_VERSION}
+
+# php-fpm image source. "no" builds the whole image on this machine (a few
+# minutes). "yes" starts from the published base image (PHP, extensions,
+# Composer, n98) and builds only the host-specific layer, which takes
+# seconds. A pinned COMPOSER_VERSION or N98_VERSION always builds locally.
+# PREBUILT_PHP_IMAGE overrides the repository the base image comes from
+# (tag = PHP_VERSION); empty means the bootstrap's own published image.
+PREBUILT_IMAGES=${PREBUILT_IMAGES}
+PREBUILT_PHP_IMAGE=${PREBUILT_PHP_IMAGE:-}
+
 USE_VARNISH=${USE_VARNISH}
 USE_NODE=${USE_NODE}
 
+# Optional RabbitMQ service for Magento's message queues (yes / no). On an
+# installed project also run the setup:config:set --amqp-* command from the
+# README; \`make install\` does it by itself.
+USE_RABBITMQ=${USE_RABBITMQ}
+RABBITMQ_VERSION=${RABBITMQ_VERSION}
+
 HOST_OS=${HOST_OS}
+
+# Publish service ports on the host (localhost:8080, :8025, :3300, ...).
+# "no" (Linux only) publishes none: every service answers on its container
+# IP, so several projects run side by side and nothing listens on the LAN.
+# \`make up\` prints the addresses. Change, then \`make rebuild-config && make up\`.
+PUBLISH_PORTS=${PUBLISH_PORTS}
 
 # Host user identity captured at configure time. www-data (php-fpm), nginx
 # (web) and node (nodejs) are remapped to these ids when the images build,
@@ -796,7 +893,7 @@ HOST_GID=${HOST_GID}
 
 # Third octet of the /24 subnet (Linux only — macOS uses service-name DNS).
 # Container IPs are derived: db=.2 redis=.3 web=.4 php-fpm=.5 opensearch=.6
-# nodejs=.7 mailhog=.8 phpmyadmin=.9 varnish=.10
+# nodejs=.7 mailpit=.8 phpmyadmin=.9 varnish=.10 rabbitmq=.11
 # Edit and run \`make rebuild-config\` if you hit a subnet conflict.
 DOCKER_SUBNET_BASE=${SUBNET_BASE}
 
