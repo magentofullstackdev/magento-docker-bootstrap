@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.5.0] - 2026-12-28
+## [1.5.1] - 2026-12-28
+
+First release of the 1.5 line. Version 1.5.0 was never released.
 
 Adds Mage-OS 4.2.0 and 4.1.0, moves the php-fpm image from a frozen
 Composer 2.10 to the current 2.x and keeps it current, and prepares

@@ -117,7 +117,7 @@ MySQL only (MariaDB has no binary log by default). An old checkout whose `docker
 
 The php-fpm Dockerfile has two stages: `base` (PHP, extensions, Composer, n98; minutes) and `final` (helper scripts + UID/GID remap; seconds). The generated `compose.yaml` sets `pull: true` on the php-fpm build, so every `make up` / `make build` checks the registry and rebuilds what moved upstream: seconds for a new Composer, the whole `base` stage when the PHP image was republished. That is also why a `make up` can suddenly compile for minutes.
 
-- Old Composer in the container: the generated files predate 1.5.0 (no `pull: true`, no `COMPOSER_VERSION`) or `COMPOSER_VERSION` is pinned in `.env`. Fix: `make rebuild-config && make up` (keeps the DB).
+- Old Composer in the container: the generated files predate 1.5.1 (no `pull: true`, no `COMPOSER_VERSION`) or `COMPOSER_VERSION` is pinned in `.env`. Fix: `make rebuild-config && make up` (keeps the DB).
 - Offline: `make up` fails at "load metadata". Use `make start` (no build).
 - Never drop `pull: true` to speed things up: Docker then prefers tags already in the local image store, however old (a `composer:2` pulled months ago ends up in the image).
 

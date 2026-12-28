@@ -464,7 +464,7 @@ After changing any of them: `make rebuild-config && make up` (rebuilds what chan
 **How updates reach you.** The generated `compose.yaml` sets `pull: true` on the php-fpm build, so every `make up` / `make build` checks the registry for the tags the image is built from and rebuilds only what moved: a few seconds when a new Composer is out, the whole `base` stage when the PHP image itself was republished (or a download, with prebuilt images). Without that setting Docker prefers a tag that already sits in the local image store, however old: a `composer:2` pulled months ago for something else would silently end up in the image. Two consequences:
 
 - Offline, `make up` cannot check the registry and stops. Use `make start`, which starts the existing containers without building.
-- A project configured before 1.5.0 has neither `pull: true` nor `COMPOSER_VERSION` in its generated files. Run `make rebuild-config && make up` once.
+- A project configured before 1.5.1 has neither `pull: true` nor `COMPOSER_VERSION` in its generated files. Run `make rebuild-config && make up` once.
 
 **Prebuilt base images.** With `PREBUILT_IMAGES=yes`, the build pulls `<repository>:<PHP_VERSION>` and only runs the final stage, so a new project is ready in seconds and all your projects share the same base layers on disk instead of a separate ~1 GB image each. The images are rebuilt every week by `.github/workflows/publish-images.yml` for amd64 and arm64, with an SBOM and signed provenance. That weekly rebuild is also how PHP patch releases and Composer fixes reach an existing project: the next `make up` pulls the new base and redoes the final stage. Two details:
 
