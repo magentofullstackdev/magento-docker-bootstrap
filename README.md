@@ -1,8 +1,19 @@
-# Magento / MageOS Docker Bootstrap
+<h1 align="center">Magento / MageOS Docker Bootstrap</h1>
 
-[![smoke](https://github.com/magentofullstackdev/magento-docker-bootstrap/actions/workflows/smoke.yml/badge.svg)](https://github.com/magentofullstackdev/magento-docker-bootstrap/actions/workflows/smoke.yml)
+<p align="center">
+  <a href="https://github.com/magentofullstackdev/magento-docker-bootstrap/actions/workflows/smoke.yml"><img src="https://img.shields.io/github/actions/workflow/status/magentofullstackdev/magento-docker-bootstrap/smoke.yml?branch=main&style=flat-square&label=Smoke%20test" alt="Smoke test"></a>
+  <a href="https://github.com/magentofullstackdev/magento-docker-bootstrap/releases"><img src="https://img.shields.io/github/v/release/magentofullstackdev/magento-docker-bootstrap?style=flat-square&label=Release" alt="Latest release"></a>
+  <a href="./LICENSE"><img src="https://img.shields.io/github/license/magentofullstackdev/magento-docker-bootstrap?style=flat-square&color=eab308" alt="MIT License"></a>
+  <a href="#prerequisites"><img src="https://img.shields.io/badge/Docker-Compose%20v2-2496ED?style=flat-square" alt="Docker with Compose v2"></a>
+  <a href="#how-container-ips-work"><img src="https://img.shields.io/badge/Runs%20on-Linux%20%7C%20macOS%20%7C%20Windows-0d9488?style=flat-square" alt="Runs on Linux, macOS and Windows"></a>
+</p>
+<p align="center">
+  <a href="#compatibility-matrix"><img src="https://img.shields.io/badge/PHP-8.1%20%7C%208.2%20%7C%208.3%20%7C%208.4%20%7C%208.5-777BB4?style=flat-square" alt="PHP 8.1 to 8.5"></a>
+  <a href="#compatibility-matrix"><img src="https://img.shields.io/badge/Magento-2.4.6%20%7C%202.4.7%20%7C%202.4.8%20%7C%202.4.9-F46F25?style=flat-square" alt="Magento 2.4.6 to 2.4.9"></a>
+  <a href="#compatibility-matrix"><img src="https://img.shields.io/badge/Mage--OS-2.x%20%7C%203.x%20%7C%204.x-EA580C?style=flat-square" alt="Mage-OS 2.x, 3.x and 4.x"></a>
+</p>
 
-> A configurable, batteries-included Docker dev environment for Magento 2 (Open Source / Adobe Commerce / Cloud) and MageOS — built around the daily ergonomics of a working Magento developer.
+<p align="center">A configurable, batteries-included Docker dev environment for Magento 2 (Open Source / Adobe Commerce / Cloud) and MageOS, built around the daily ergonomics of a working Magento developer.</p>
 
 ## Why this exists
 
