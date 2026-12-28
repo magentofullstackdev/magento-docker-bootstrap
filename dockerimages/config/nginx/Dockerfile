@@ -1,7 +1,7 @@
 FROM nginx:1.30-alpine
 
-LABEL org.opencontainers.image.authors="Sergiu Ro. <sergiu.ro@magentofullstack.dev>"
-LABEL org.opencontainers.image.source="https://magentofullstack.dev"
+LABEL org.opencontainers.image.authors="Sergiu Ro. <sergiu@ropot.dev>"
+LABEL org.opencontainers.image.source="https://ropot.dev"
 LABEL org.opencontainers.image.title="magento-docker-bootstrap / nginx"
 LABEL org.opencontainers.image.licenses="MIT"
 

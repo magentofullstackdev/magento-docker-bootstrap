@@ -522,6 +522,6 @@ Pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). The most u
 
 ---
 
-**Author**: Sergiu Ro. — [magentofullstack.dev](https://magentofullstack.dev) · `sergiu.ro@magentofullstack.dev`
+**Author**: Sergiu Ro. · [ropot.dev](https://ropot.dev) · `sergiu@ropot.dev`
 
 If this saves you a few hours of yak-shaving, drop me a line. Always happy to hear how other people use it.

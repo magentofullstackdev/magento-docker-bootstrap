@@ -349,7 +349,7 @@ cat <<EOF
 ${C_BOLD}╔══════════════════════════════════════════════════════╗
 ║   Magento / MageOS Docker Bootstrap — make configure ║
 ╚══════════════════════════════════════════════════════╝${C_RESET}
-${C_DIM}                            by Sergiu Ro. — magentofullstack.dev${C_RESET}
+${C_DIM}                               by Sergiu Ro. · ropot.dev${C_RESET}
 
 Detected host OS: ${C_GREEN}${HOST_OS}${C_RESET}
 EOF
@@ -941,6 +941,6 @@ ${C_BOLD}─── Next steps ────────────────�
 
 ${C_BOLD}──────────────────────────────────────────────────────${C_RESET}
 
-${C_DIM}magento-docker-bootstrap by Sergiu Ro. — magentofullstack.dev${C_RESET}
+${C_DIM}magento-docker-bootstrap by Sergiu Ro. · ropot.dev${C_RESET}
 
 EOF

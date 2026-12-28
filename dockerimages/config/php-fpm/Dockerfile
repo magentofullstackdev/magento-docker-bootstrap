@@ -32,8 +32,8 @@ FROM php:${PHP_VERSION}-fpm-bookworm AS base
 # Re-declared so ${PHP_VERSION} is readable inside RUN steps.
 ARG PHP_VERSION
 
-LABEL org.opencontainers.image.authors="Sergiu Ro. <sergiu.ro@magentofullstack.dev>"
-LABEL org.opencontainers.image.source="https://magentofullstack.dev"
+LABEL org.opencontainers.image.authors="Sergiu Ro. <sergiu@ropot.dev>"
+LABEL org.opencontainers.image.source="https://ropot.dev"
 LABEL org.opencontainers.image.title="magento-docker-bootstrap / php-fpm"
 LABEL org.opencontainers.image.description="PHP-FPM image for Magento / MageOS development with Composer, n98-magerun2, Xdebug 3 (zero-config) and ImageMagick."
 LABEL org.opencontainers.image.licenses="MIT"
