@@ -162,12 +162,17 @@ render_ports() {
 
 # extra_hosts: php-fpm needs to reach SITE_HOST. On Linux point at varnish/web
 # static IP so cron, CLI etc. resolve it; on Mac use host-gateway.
+# host.docker.internal is Xdebug's client_host. Docker Desktop provides the
+# name by itself, a Linux engine does not: without the entry every PHP run
+# waits for a lookup that fails (XDEBUG_CONFIG below makes Xdebug look for
+# the IDE on each request), which costs seconds behind a slow resolver.
 render_php_extra_hosts() {
     if [[ "$HOST_OS" == "linux" ]]; then
         local target_ip
         if [[ "$USE_VARNISH" == "yes" ]]; then target_ip="$VARNISH_IP"; else target_ip="$WEB_IP"; fi
         cat <<EOF
     extra_hosts:
+      - "host.docker.internal:host-gateway"
       - "${SITE_HOST}:${target_ip}"
 EOF
     else
@@ -179,13 +184,9 @@ EOF
     fi
 }
 
-# xdebug client_host: on Linux point to host-gateway via extra_hosts; on Mac
-# use the magic host.docker.internal that Docker Desktop provides natively.
-if [[ "$HOST_OS" == "linux" ]]; then
-    export XDEBUG_CLIENT_HOST="host.docker.internal"
-else
-    export XDEBUG_CLIENT_HOST="host.docker.internal"
-fi
+# xdebug client_host: the same name on every host. render_php_extra_hosts
+# maps it to the host gateway.
+export XDEBUG_CLIENT_HOST="host.docker.internal"
 
 # ---------------------------------------------------------------------
 # Begin assembly
@@ -330,7 +331,12 @@ cat <<EOF
       MYSQL_USER: "\${MYSQL_USER}"
       MYSQL_PASSWORD: "\${MYSQL_PASSWORD}"
       ADMIN_EMAIL: "\${ADMIN_EMAIL}"
+      ADMIN_USER: "\${ADMIN_USER:-admin}"
+      ADMIN_PASSWORD: "\${ADMIN_PASSWORD:-admin123}"
+      ADMIN_FIRSTNAME: "\${ADMIN_FIRSTNAME:-Admin}"
+      ADMIN_LASTNAME: "\${ADMIN_LASTNAME:-User}"
       USE_RABBITMQ: "${USE_RABBITMQ}"
+      USE_VARNISH: "${USE_VARNISH}"
     depends_on:
       - db
       - redis

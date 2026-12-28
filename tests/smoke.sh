@@ -148,6 +148,14 @@ if 'varnish' in svc:
 assert ('rabbitmq' in svc) == (env.get('USE_RABBITMQ') == 'yes'), 'rabbitmq service does not follow USE_RABBITMQ'
 if 'rabbitmq' in svc:
     assert 'rabbitmq' in svc['php-fpm']['depends_on'] and svc['php-fpm']['environment']['USE_RABBITMQ'] == 'yes'
+php = svc['php-fpm']
+# Xdebug looks for the IDE under this name on every request (XDEBUG_CONFIG)
+assert 'host.docker.internal:host-gateway' in php.get('extra_hosts', []), 'php-fpm cannot resolve host.docker.internal'
+assert 'host.docker.internal' in php['environment']['XDEBUG_CONFIG'], 'XDEBUG_CONFIG lost its client_host'
+# make install reads these; without them it ignores the admin of .env and never connects Magento to Varnish
+for key in ('ADMIN_USER', 'ADMIN_PASSWORD', 'ADMIN_EMAIL', 'ADMIN_FIRSTNAME', 'ADMIN_LASTNAME'):
+    assert key in str(php['environment'].get(key, '')), f'php-fpm does not get {key} from .env'
+assert php['environment'].get('USE_VARNISH') == env['USE_VARNISH'], 'php-fpm USE_VARNISH does not follow .env'
 print('services:', sorted(d['services'].keys()), 'ids:', env['HOST_UID'] + ':' + env['HOST_GID'])
 " > /tmp/smoke-yaml.log 2>&1; then
             pass "compose.yaml structurally valid ($(grep services: /tmp/smoke-yaml.log | head -1))"
@@ -231,7 +239,16 @@ print('services:', sorted(d['services'].keys()), 'ids:', env['HOST_UID'] + ':' +
         sed 's/^/    /' /tmp/smoke-trigger.log
     fi
 
-    # 9. tear down
+    # 9. Xdebug's client_host has to resolve in php-fpm. A Linux engine does
+    # not know host.docker.internal by itself, and a lookup that fails on
+    # every PHP run made pages slow (seconds behind a VPN).
+    if docker compose exec -T php-fpm getent hosts host.docker.internal > /tmp/smoke-hosts.log 2>&1; then
+        pass "php-fpm resolves host.docker.internal ($(awk '{print $1; exit}' /tmp/smoke-hosts.log))"
+    else
+        fail "$fixture_name (php-fpm cannot resolve host.docker.internal)"
+    fi
+
+    # 10. tear down
     info "tearing stack down"
     docker compose down -v --remove-orphans > /dev/null 2>&1 || true
     pass "$fixture_name (full mode completed)"

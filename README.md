@@ -42,7 +42,7 @@ The compatibility matrix in `dockerimages/bin/init.sh` enforces the right combin
 - **MariaDB or MySQL** — your choice, with version compatibility matched to the Magento release you picked.
 - **OpenSearch** — image automatically matched to the Magento version.
 - **Valkey or Redis**, **Mailpit** (catches every mail the store sends), **phpMyAdmin**: always on.
-- **Varnish 8** (7.7 on MageOS) — optional, fully wired with a Magento 2 VCL.
+- **Varnish 8** (7.7 on MageOS): optional, with a Magento 2 VCL. `make install` connects Magento to it (page cache application and purge host).
 - **Node.js 22** — optional, Vite HMR port exposed.
 - **RabbitMQ 4.3**: optional (`USE_RABBITMQ=yes`), wired into `make install`.
 - **Restore points**: `make snapshot` / `make snapshot-restore`, plus an automatic snapshot before every command that destroys the database.
@@ -82,6 +82,8 @@ The last two lines are for a new store; with an existing project see [Bringing y
 Want to skip the menu entirely? `make configure PRESET=magento-latest` jumps straight into the preset path, and `make configure PRESET=magento-latest PROJECT_NAME=myshop` skips every prompt.
 
 Open `https://<your-domain>`. The certificate is self-signed, so the browser asks once; `make cert` replaces it with one your browsers trust (see [HTTPS certificate](#https-certificate)).
+
+The admin is at `/admin`, with the user and password of `.env` (`ADMIN_USER` / `ADMIN_PASSWORD`, by default `admin` / `admin123`; to change them, edit `.env` and run `make up` before `make install`). On a stock Magento `make install` switches the admin two-factor login off. On Mage-OS it stays on: the first login sends a set-up mail, which lands in [Mailpit](#service-urls), and the last lines of `make install` print the command that switches it off (from Mage-OS 4.x the passkey login of customer accounts goes off with it, which is why the choice is yours).
 
 For all subsequent starts use `make up` (or `make start` if images are already built). `make init` is reserved for the first build because it forces `--no-cache`.
 
@@ -316,7 +318,7 @@ Enabled in trigger mode on port **9001** (mapped to host). To start a session:
 - **PhpStorm**: enable “Listen for PHP Debug Connections”, set the language level to your chosen PHP version, mark `httpdocs/` as the deployment root, and add a path mapping `httpdocs/` -> `/var/www/html`. The IDE server name configured in the container is `${SITE_NAME}Docker` (your project name, capitalised — e.g. `HyperionDocker`).
 - **Browser**: use a Xdebug helper extension and toggle it on.
 
-`xdebug.discover_client_host=true` means you do not need to set a client IP — Xdebug talks back to whoever opened the connection.
+`xdebug.discover_client_host=true` means you do not need to set a client IP: Xdebug talks back to whoever opened the connection. Command-line runs (`bin/magento`, cron) have no such connection and look for the IDE on `host.docker.internal`, which the container resolves to your computer on every platform.
 
 ### Toggling Xdebug at runtime
 

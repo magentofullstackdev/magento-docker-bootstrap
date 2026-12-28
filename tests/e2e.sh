@@ -7,8 +7,8 @@
 #   make test-e2e [PRESET=mageos-latest] [REPO=https://mirror.mage-os.org/] [KEEP=1]
 #
 # What runs: configure, up, create-project, install, then checks on the
-# storefront, admin, REST, GraphQL, search, cache, sessions, mail, Varnish
-# and RabbitMQ (when the stack has them), the bin/ wrappers and the
+# storefront, the admin login, REST, GraphQL, search, cache, sessions, mail,
+# Varnish and RabbitMQ (when the stack has them), the bin/ wrappers and the
 # database snapshots. Needs Docker and network access and takes 10-20
 # minutes, most of it Composer.
 #
@@ -105,6 +105,9 @@ else
     mk configure PRESET="$CONFIG" PROJECT_NAME="$PROJECT" DOMAIN="$HOST" USE_NODE=no >"$LOG" 2>&1 || abort "configure"
 fi
 pass "configure"
+# An admin of our own, so the login check below proves that make install
+# takes it from .env (it once created admin / admin123 whatever .env said).
+sed -i.bak -e 's/^ADMIN_USER=.*/ADMIN_USER=e2eadmin/' -e 's/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=E2ePass2026x/' "$W/.env" && rm -f "$W/.env.bak"
 set -a
 # shellcheck disable=SC1091
 . "$W/.env"
@@ -141,6 +144,9 @@ if "${CURL[@]}" -o /dev/null "https://${HOST}/" 2>>"$LOG"; then
 else
     fail "nginx does not answer on ${WEB_ADDR}:443"
 fi
+# Xdebug looks for the IDE under this name on every PHP run.
+hdi="$(dc exec -T php-fpm getent hosts host.docker.internal 2>>"$LOG" | awk '{print $1; exit}')"
+if [[ -n "$hdi" ]]; then pass "php-fpm resolves host.docker.internal ($hdi)"; else fail "php-fpm cannot resolve host.docker.internal"; fi
 
 # -------------------------------------------------------- create-project
 step "make create-project"
@@ -182,6 +188,34 @@ fi
 # The first hit compiles and generates static content in developer mode.
 c="$(code -L "https://${HOST}/")";      if [[ "$c" == 200 ]]; then pass "storefront home 200"; else fail "storefront home -> $c"; fi
 c="$(code -L "https://${HOST}/admin")"; if [[ "$c" == 200 ]]; then pass "admin login page 200"; else fail "admin -> $c"; fi
+
+# The admin of .env logs in. Behind the login a stock Magento shows the
+# dashboard (make install switches the two-factor login off there); Mage-OS
+# keeps the second factor and sends its set-up mail, which Mailpit catches.
+env_php() { php_x "php -r '\$e = include \"app/etc/env.php\"; echo $1;'" 2>>"$LOG"; }
+m0="$(mails)"
+key="$("${CURL[@]}" -L -c "$W/admin.jar" "https://${HOST}/admin/" | grep -oE 'name="form_key"[^>]*value="[^"]+"' | head -n1 | sed -E 's/.*value="([^"]+)".*/\1/')"
+landing="$("${CURL[@]}" -L -b "$W/admin.jar" -c "$W/admin.jar" -o "$W/admin.html" -w '%{url_effective}' \
+    --data-urlencode "form_key=${key}" \
+    --data-urlencode "login[username]=${ADMIN_USER}" \
+    --data-urlencode "login[password]=${ADMIN_PASSWORD}" \
+    "https://${HOST}/admin/")"
+info "$(grep -m1 'admin two-factor login' "$LOG" | sed 's/^ *//')"
+if [[ "$FLAVOUR" == "magento" ]]; then
+    if grep -q 'class="admin-user' "$W/admin.html" && [[ "$landing" != *tfa* ]]; then
+        pass "admin login as ${ADMIN_USER} (from .env) reaches the dashboard, no second factor"
+    else
+        fail "admin login as ${ADMIN_USER} does not reach the dashboard (landed on ${landing})"
+    fi
+else
+    sleep 3
+    m1="$(mails)"
+    if [[ "$landing" == *tfa* && "${m1:-0}" -gt "${m0:-0}" ]]; then
+        pass "admin login as ${ADMIN_USER} (from .env) is accepted; the second factor stays on and its set-up mail reached Mailpit"
+    else
+        fail "admin login as ${ADMIN_USER}: landed on ${landing}, mails ${m0:-?} -> ${m1:-?} (expected the two-factor page and one mail)"
+    fi
+fi
 c="$(code "https://${HOST}/rest/V1/directory/countries")"
 if [[ "$c" == 200 ]]; then pass "REST /V1/directory/countries 200"; else fail "REST -> $c"; fi
 g="$("${CURL[@]}" -H 'Content-Type: application/json' -d '{"query":"{ storeConfig { store_code base_currency_code } }"}' "https://${HOST}/graphql")"
@@ -201,6 +235,8 @@ code "https://${HOST}/customer/account/login/" -c "$W/cookies.txt" >/dev/null
 ks="$(dc exec -T redis sh -c '(valkey-cli info keyspace 2>/dev/null || redis-cli info keyspace)' | tr -d '\r' | grep '^db' | tr '\n' ' ')"
 if [[ "$ks" == *db0:* ]]; then pass "cache keys in the cache service (db0)"; else fail "no cache keys in db0 ($ks)"; fi
 if [[ "$ks" == *db2:* ]]; then pass "sessions in the cache service (db2)"; else fail "no session keys in db2 ($ks)"; fi
+mc="$(env_php '$e["session"]["redis"]["max_concurrency"] ?? 0')"
+if [[ "${mc:-0}" -ge 20 ]]; then pass "session max_concurrency is $mc"; else fail "session max_concurrency is '${mc}' (Magento's default of 6 loses requests of a slow admin page)"; fi
 
 step "mail"
 m0="$(mails)"
@@ -223,12 +259,13 @@ if [[ "${m2:-0}" -gt "${m1:-0}" ]]; then pass "PHP mail() reached Mailpit"; else
 if [[ "$USE_VARNISH" == "yes" ]]; then
     step "Varnish"
     hdr() { "${CURL[@]}" -D - -o /dev/null "https://${HOST}/" | tr -d '\r' | grep -iE '^(x-varnish|x-magento-cache-debug):' | tr '\n' ' '; }
-    if php_x 'bin/magento config:set system/full_page_cache/caching_application 2 >/dev/null
-              bin/magento setup:config:set --http-cache-hosts=varnish -n >/dev/null
-              bin/magento cache:flush >/dev/null'; then
-        pass "Magento switched to the Varnish page cache"
+    # Nothing is set here: make install has to leave Magento connected.
+    app="$(php_x 'bin/magento config:show system/full_page_cache/caching_application' 2>>"$LOG" | tr -d '[:space:]')"
+    purge="$(env_php '($e["http_cache_hosts"][0]["host"] ?? "-") . ":" . ($e["http_cache_hosts"][0]["port"] ?? "-")')"
+    if [[ "$app" == 2 && "$purge" == "varnish:80" ]]; then
+        pass "make install connected Magento to Varnish (page cache application 2, purge to $purge)"
     else
-        fail "could not switch Magento to Varnish"
+        fail "Magento is not connected to Varnish (caching application '$app', purge host '$purge')"
     fi
     hdr >/dev/null
     h="$(hdr)"

@@ -4,6 +4,35 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+What a new store still needed by hand after `make install`, reported from daily use of 1.5.1.
+
+### Fixed
+
+- **php-fpm could not resolve `host.docker.internal` on Linux.** The name is Xdebug's `client_host`, and Xdebug looks for the IDE on every PHP run (the container's `XDEBUG_CONFIG` variable starts a debug session each time). Docker Desktop provides the name, a Linux engine does not, so every request and every `bin/magento` call waited for a lookup that failed: on the test machine a one-line PHP page took 72 ms instead of 6 ms (median of 25 requests) and a `php -r` call 129 ms instead of 25 ms; behind a slow resolver such as a VPN it is seconds. The name now points at the host gateway on Linux too. Xdebug also reaches the IDE from command-line runs on Linux now.
+- **`make install` did not connect Magento to Varnish.** With `USE_VARNISH=yes` Varnish stood in front of the store, but Magento kept its built-in page cache and had no purge host, so Varnish cached nothing and was never purged. The install now sets the purge host (`varnish:80`) and Varnish as the page cache application. The end-to-end test used to set both itself, which hid the gap.
+- **`make install` ignored the admin of `.env`.** Only `ADMIN_EMAIL` reached the container, so the admin was created as `admin` / `admin123` whatever `ADMIN_USER`, `ADMIN_PASSWORD`, `ADMIN_FIRSTNAME` and `ADMIN_LASTNAME` said.
+
+### Changed
+
+- **`make install` says what it did with the admin two-factor login.** The behaviour is the same: off on a stock Magento, on everywhere else. On Mage-OS it used to stay on by accident (the command named a module Mage-OS does not have, and its failure was hidden); now it stays on by decision, because from 4.x the passkey login of customer accounts (`MageOS_PasskeyAuth`) depends on the two-factor module and would go off with it. The last lines of the install print the state and, where it is on, the exact command that switches it off. The first admin login sends its set-up mail, which Mailpit catches.
+- **A new store allows 50 requests to wait for one session** (`max_concurrency`, Magento's default is 6), the value `env.sample.php` has always shown. A slow developer-mode admin page fires more parallel requests than six.
+- Smoke test: php-fpm must get `host.docker.internal`, the admin keys and `USE_VARNISH`; full mode resolves the name inside the container. End-to-end test: an admin of its own in `.env`, a real admin login (dashboard on Magento, two-factor page plus mail on Mage-OS), the session setting, and the Varnish connection as `make install` left it.
+
+### Upgrading
+
+- Existing project: `make rebuild-config && make up`. php-fpm is recreated (the name resolves, the admin keys arrive); the database is kept.
+- A store that is already installed keeps its Magento settings. With Varnish, connect it once:
+
+  ```bash
+  bin/magento setup:config:set --no-interaction --http-cache-hosts=varnish:80
+  bin/magento config:set system/full_page_cache/caching_application 2
+  bin/magento cache:flush
+  ```
+
+  Optional, for the sessions: `bin/magento setup:config:set --no-interaction --session-save-redis-max-concurrency=50`.
+
 ## [1.5.1] - 2026-12-28
 
 First release of the 1.5 line. Version 1.5.0 was never released.

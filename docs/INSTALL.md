@@ -83,6 +83,8 @@ make sethostip
 
 > MageOS 4.2.0 needs no advisory exemption. An older release (4.1.0, 4.0.0, 3.x, 2.x) pins dependencies with security advisories; `make create-project` exempts exactly those, see [Composer refuses to install: security advisories](#composer-refuses-to-install-security-advisories).
 
+> **Admin login.** On MageOS the admin asks for a second factor, as MageOS ships it: the first login sends a set-up mail, which Mailpit catches. `make install` ends with the command that switches it off. From 4.x that command also disables `MageOS_PasskeyAuth`, the passkey login of customer accounts, because it depends on the two-factor module; that is why the stack leaves the choice to you. On Magento (Scenario A) `make install` switches the two-factor login off by itself.
+
 By hand, inside the container (`make shell`): `rm -f .gitkeep`, then `composer create-project --repository-url=https://repo.mage-os.org/ mage-os/project-community-edition .` (without a version Composer takes the newest release).
 
 Done. See the official guide for more options (e.g. nightly builds, edge releases): [MageOS Installation](https://mage-os.org/get-started/installation/).
@@ -132,6 +134,14 @@ make import-db FILE=db_dumps/staging-2026-04.sql.gz   # -> your filename
 ```
 
 Otherwise run `make install` for a fresh DB, but make sure `app/etc/env.php` doesn't get committed to your repo (it's project-specific).
+
+With Varnish enabled (`USE_VARNISH=yes`), `make install` connects Magento to it. A database that came from a dump keeps the settings of the place it came from, so connect it once:
+
+```bash
+bin/magento setup:config:set --no-interaction --http-cache-hosts=varnish:80
+bin/magento config:set system/full_page_cache/caching_application 2
+bin/magento cache:flush
+```
 
 Finally:
 

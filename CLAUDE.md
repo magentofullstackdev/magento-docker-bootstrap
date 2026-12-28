@@ -67,6 +67,30 @@ Linux only. Set `PUBLISH_PORTS=no` in the `.env` of each project, then `make reb
 
 Mailpit replaced MailHog (same ports, UI on 8025; the `mailhog` hostname still resolves). Inside php-fpm `/usr/sbin/sendmail` is msmtp and hands everything to `mailpit:1025` (`/etc/msmtprc`). Check: `docker compose exec -T -u www-data php-fpm php -r 'var_dump(mail("a@example.com","t","b"));'`, then the Mailpit UI. If `mail()` returns `false`, check that the php-fpm image is current (`docker compose exec -T php-fpm ls -l /usr/sbin/sendmail` must point at msmtp); `make up` rebuilds an older one.
 
+### "The admin asks for a second factor"
+
+By design on MageOS, not a fault. `make install` switches the admin two-factor login off only on a stock Magento (where both `Magento_TwoFactorAuth` and `Magento_AdminAdobeImsTwoFactorAuth` exist). Everywhere else it stays on, a decision of the maintainer (December 2026): from MageOS 4.x `MageOS_PasskeyAuth`, the passkey login of customer accounts, depends on the two-factor module and goes off with it. The last lines of `make install` say which state the store is in.
+
+- First login: the set-up mail is in Mailpit.
+- The user wants it off: ask first, name the passkey consequence on MageOS 4.x, then disable the modules together, exactly those that are enabled (`bin/magento module:status --enabled | grep -E 'TwoFactorAuth|PasskeyAuth'`): `bin/magento module:disable <names> && bin/magento setup:upgrade`. One unknown name makes the whole command fail.
+- Never make `install.sh` switch it off on MageOS, and never hide a failure of that step again (`|| true` is what kept this unnoticed until 1.5.1).
+
+### "Varnish is enabled but nothing is cached" / "cache:flush does not purge Varnish"
+
+Magento has to know about Varnish: `bin/magento config:show system/full_page_cache/caching_application` must print `2`, and `app/etc/env.php` needs `http_cache_hosts` (`varnish:80`). `make install` sets both when `USE_VARNISH=yes`. A store installed with 1.5.1 or older, or one whose database came from a dump, lacks them:
+
+```bash
+bin/magento setup:config:set --no-interaction --http-cache-hosts=varnish:80
+bin/magento config:set system/full_page_cache/caching_application 2
+bin/magento cache:flush
+```
+
+If the settings are right and purges still do nothing: `docker compose exec -T varnish varnishadm backend.list`, and the `purge` ACL in `default.vcl` must cover php-fpm.
+
+### "Every page is slow on Linux, worse with a VPN"
+
+`docker compose exec -T php-fpm getent hosts host.docker.internal` prints nothing: a checkout of 1.5.1 or older. Xdebug looks for the IDE under that name on every PHP run (the `XDEBUG_CONFIG` variable of the container starts a session each time), and a name that does not resolve costs a failed lookup per request. Fix: update the checkout, `make rebuild-config && make up`. In `render-compose.sh` php-fpm must keep `host.docker.internal:host-gateway` in `extra_hosts` on every host OS. `make xdebug-off` is the other way out when no debugger is needed.
+
 ### "I edited the VCL and nothing changed"
 
 Varnish reads `dockerimages/config/varnish/default.vcl` once, at start. `docker compose restart varnish` loads an edit (the cache is emptied). `make rebuild-config && make up` does the same: the generated `compose.yaml` carries the file's checksum as a label, so a changed VCL recreates the varnish container and an unchanged one does not.
@@ -142,6 +166,7 @@ Edit `.env`:
 - `PHP_VERSION=8.5` (must be allowed for that Magento release; 2.4.9 certifies 8.5 only, 8.4 is upgrade-only)
 - `OPENSEARCH_VERSION=3.10.1` (must be allowed for that Magento release; Adobe recommends the latest 3.x minor)
 - `HOST_UID` / `HOST_GID` (host user ids the container users are remapped to; change needs `docker compose build php-fpm web nodejs`)
+- `ADMIN_USER` / `ADMIN_PASSWORD` / `ADMIN_EMAIL` / `ADMIN_FIRSTNAME` / `ADMIN_LASTNAME` (the admin `make install` creates; read from the php-fpm container, so `make up` after an edit and before the install. They do nothing to a store that is already installed: there use `bin/magento admin:user:create`)
 - `PUBLISH_PORTS=no|yes` (host ports; `no` is Linux only and lets several projects run at once)
 - `USE_RABBITMQ=yes` + `RABBITMQ_VERSION=4.3` (optional message queue service; `make install` wires it, an installed project needs `bin/magento setup:config:set --amqp-host=rabbitmq --amqp-port=5672 --amqp-user=magento --amqp-password=magento --amqp-virtualhost=/`)
 - `SNAPSHOT=no` / `SNAPSHOT_KEEP=5` (automatic database snapshots before destructive commands: off / how many to keep)
@@ -194,9 +219,9 @@ For each of these, ask explicitly: "This will [destroy X]. Are you sure?"
 The repo has its own smoke test harness for the bootstrap itself (not for the user's Magento code):
 
 - `make test` — fast: runs `tests/smoke.sh`, which renders `compose.yaml` from each fixture in `tests/fixtures/` (`minimal.env`, `full-stack.env`, `mageos.env`, `mageos-3.env`, `mageos-4.env`, `magento-249.env`, `valkey.env`) and validates the YAML. Requires `pyyaml`. Takes seconds.
-  It also checks that `PREBUILT_IMAGES=yes` points the php-fpm build at `<repository>:<php>`, that a pinned Composer / n98 version falls back to the local `base` stage, that `make configure` over an existing `.env` re-derives the cache / Varnish tags from the matrix, that every core service has a healthcheck, and that `PUBLISH_PORTS=no` leaves no host port.
-- `make test-full`: `make test` plus actually `docker compose up --wait`-ing each fixture (healthchecks must pass), curl-ing the stack and creating a trigger as the database user (the MySQL binary-log regression). Takes minutes; needs Docker. CI runs this on `main` pushes only.
-- `make test-e2e [PRESET=mageos-latest] [REPO=...] [KEEP=1]`: `tests/e2e.sh`: copies the checkout to a temp folder, then configure, up, create-project, install and about 30 checks on a real store (HTTP, search, cache, mail, Varnish, wrappers, snapshots). 10-20 minutes, needs network. Not in CI. Magento presets need Marketplace keys or `REPO=https://mirror.mage-os.org/`.
+  It also checks that `PREBUILT_IMAGES=yes` points the php-fpm build at `<repository>:<php>`, that a pinned Composer / n98 version falls back to the local `base` stage, that `make configure` over an existing `.env` re-derives the cache / Varnish tags from the matrix, that every core service has a healthcheck, that `PUBLISH_PORTS=no` leaves no host port, and that php-fpm gets `host.docker.internal`, the admin keys and `USE_VARNISH`.
+- `make test-full`: `make test` plus actually `docker compose up --wait`-ing each fixture (healthchecks must pass), curl-ing the stack and creating a trigger as the database user (the MySQL binary-log regression) and resolving `host.docker.internal` in php-fpm. Takes minutes; needs Docker. CI runs this on `main` pushes only.
+- `make test-e2e [PRESET=mageos-latest] [REPO=...] [KEEP=1]`: `tests/e2e.sh`: copies the checkout to a temp folder, then configure, up, create-project, install and about 30 checks on a real store (HTTP, admin login with an admin of its own, search, cache, sessions, mail, Varnish as `make install` left it, wrappers, snapshots). 10-20 minutes, needs network. Not in CI. Magento presets need Marketplace keys or `REPO=https://mirror.mage-os.org/`.
 
 CI (`.github/workflows/smoke.yml`) runs three jobs on every push/PR:
 1. **fast** — `make test`
