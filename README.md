@@ -344,6 +344,7 @@ Things to know:
 - Start such a project with `make up` or `make start`, not with a bare `docker compose up`: the make targets create the router and its network first. Without them Compose stops with "network magento-router declared as external, but could not be found".
 - WSL: the browser runs on Windows and reads the Windows hosts file (`C:\Windows\System32\drivers\etc\hosts`), so the line `127.0.0.1 <domain>` goes there; `make sethostip` writes the one inside WSL.
 - Linux does not need it (`no` is simpler and has no router), but it works there too.
+- The extra hop costs next to nothing. On a Mage-OS 4.2.0 test store on Linux the same uncached page took 70 ms straight from the web container and 70 ms through the router; a page served by Varnish took 3 ms and 3 to 4 ms.
 
 It is marked experimental because it has been tested on Linux only, with two stores at once behind one router. If you run it on a Mac or on Windows, an issue saying how it went is welcome.
 
