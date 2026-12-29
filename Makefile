@@ -69,6 +69,8 @@ endif
 
 # Where the helper services answer. With PUBLISH_PORTS=no (Linux) nothing
 # is published on the host and each service is reached on its container IP.
+# With PUBLISH_PORTS=proxy each project has host ports of its own, counted
+# from 20000 + DOCKER_SUBNET_BASE * 10 (render-compose.sh assigns them).
 ifeq ($(PUBLISH_PORTS)-$(HOST_OS),no-linux)
     IP_BASE      := 10.10.$(DOCKER_SUBNET_BASE)
     URL_PMA      := http://$(IP_BASE).9
@@ -76,6 +78,14 @@ ifeq ($(PUBLISH_PORTS)-$(HOST_OS),no-linux)
     URL_VARNISH  := http://$(IP_BASE).10
     URL_RABBITMQ := http://$(IP_BASE).11:15672
     DB_ADDRESS   := $(IP_BASE).2:3306
+else ifeq ($(PUBLISH_PORTS),proxy)
+    PORT_PREFIX  := $(shell echo $$(( 2000 + $(or $(DOCKER_SUBNET_BASE),5) )))
+    URL_PMA      := http://localhost:$(PORT_PREFIX)1
+    URL_MAIL     := http://localhost:$(PORT_PREFIX)2
+    URL_VARNISH  := http://localhost:$(PORT_PREFIX)4
+    URL_RABBITMQ := http://localhost:$(PORT_PREFIX)5
+    URL_NODE     := http://localhost:$(PORT_PREFIX)7
+    DB_ADDRESS   := localhost:$(PORT_PREFIX)0
 else
     URL_PMA      := http://localhost:8080
     URL_MAIL     := http://localhost:8025
@@ -102,6 +112,7 @@ done
 @echo "      Database:     $(DB_ADDRESS)"
 @if [ "$(USE_VARNISH)" = "yes" ]; then echo "      Varnish:      $(URL_VARNISH)"; fi
 @if [ "$(USE_RABBITMQ)" = "yes" ]; then echo "      RabbitMQ:     $(URL_RABBITMQ)  (magento / magento)"; fi
+@if [ -n "$(URL_NODE)" ] && [ "$(USE_NODE)" = "yes" ]; then echo "      Node / Vite:  $(URL_NODE)"; fi
 @echo "      Xdebug:       $(if $(filter on yes true 1,$(XDEBUG)),on  (make xdebug-off),off  (make xdebug-on))"
 @echo ""
 @echo "===================== OK ====================="
@@ -152,7 +163,7 @@ new:  ## New store in one go: configure (unless .env exists), up, create-project
 # The last lines of `make new`: a target of its own because SITE_HOST is
 # only known to a make that started after .env was written.
 new-done:
-	@ip="$$($(DC) exec -T web hostname -i 2>/dev/null | tr -d '[:space:]' || true)"; \
+	@ip="$$($(HOSTS_ADDR) 2>/dev/null | tr -d '[:space:]' || true)"; \
 	echo ""; \
 	echo "✓ Store ready$${NEW_MINUTES:+ in about $$NEW_MINUTES min}: https://$(SITE_HOST)/   (admin: /admin, user and password are ADMIN_USER / ADMIN_PASSWORD in .env)"; \
 	known=yes; \
@@ -201,26 +212,33 @@ ensure-volumes:  ## Ensure external Docker volumes exist (idempotent)
 ensure-cert:
 	@DC="$(DC)" bash dockerimages/bin/cert.sh auto
 
+# PUBLISH_PORTS=proxy: the router all projects share has to be there before
+# the web container can join its network. Nothing to do in the other modes.
+ensure-router:
+ifeq ($(PUBLISH_PORTS),proxy)
+	@bash dockerimages/bin/router.sh ensure
+endif
+
 cert: check  ## Browser-trusted HTTPS for the local domain (needs mkcert on the host)
 	@DC="$(DC)" bash dockerimages/bin/cert.sh install
 
 ##@ Container lifecycle (mirrors the original `project` script)
-.PHONY: init up start stop restart kill rebuild build update logs magento-logs ps ensure-volumes
-init: check ensure-volumes ensure-cert  ## Build with --no-cache and start (use after first `configure`)
+.PHONY: init up start stop restart kill rebuild build update logs magento-logs ps ensure-volumes ensure-cert ensure-router
+init: check ensure-volumes ensure-cert ensure-router  ## Build with --no-cache and start (use after first `configure`)
 	@$(DC) build --no-cache
 	@$(DC) up -d --remove-orphans $(WAIT) || $(WAIT_HINT)
 	$(BANNER)
 
-up: check ensure-volumes ensure-cert  ## Start containers (build if needed) and wait until they are ready
+up: check ensure-volumes ensure-cert ensure-router  ## Start containers (build if needed) and wait until they are ready
 	@$(DC) up -d --build --remove-orphans $(WAIT) || $(WAIT_HINT)
 	$(BANNER)
 
-start: check ensure-volumes ensure-cert  ## Start already-built containers and wait until they are ready
+start: check ensure-volumes ensure-cert ensure-router  ## Start already-built containers and wait until they are ready
 	@$(DC) start
 	@$(DC) up -d --no-build --no-recreate $(WAIT) || $(WAIT_HINT)
 	$(BANNER)
 
-update: check ensure-volumes ensure-cert  ## Pull newer images, rebuild on current bases, recreate what changed (keeps the DB)
+update: check ensure-volumes ensure-cert ensure-router  ## Pull newer images, rebuild on current bases, recreate what changed (keeps the DB)
 	@$(DC) pull --ignore-buildable
 	@$(DC) build --pull
 	@$(DC) up -d --remove-orphans $(WAIT) || $(WAIT_HINT)
@@ -239,7 +257,7 @@ kill:  ## Stop + remove containers AND volumes (destroys DB! saved to db_dumps/s
 	@$(DC) stop
 	@$(DC) down -v
 
-rebuild: check ensure-volumes ensure-cert  ## kill + build --no-cache + up (full reset, destroys DB! saved first like `kill`)
+rebuild: check ensure-volumes ensure-cert ensure-router  ## kill + build --no-cache + up (full reset, destroys DB! saved first like `kill`)
 	@$(SNAPSHOT_SH) auto rebuild
 	@$(DC) stop
 	@$(DC) down -v
@@ -274,9 +292,28 @@ db: check  ## Open bash inside the database container as root
 	@$(DC) exec --user root db bash
 
 ##@ Networking helpers
-.PHONY: myip sethostip setdomain subnets check-images check-matrix open
+.PHONY: myip sethostip setdomain subnets check-images check-matrix open router router-down
+# The address of the web container on the project's own network (with
+# PUBLISH_PORTS=proxy it sits on the router's network as well).
+WEB_IP = id="$$($(DC) ps -q web)"; [[ -z "$$id" ]] || docker inspect -f '{{range $$name, $$net := .NetworkSettings.Networks}}{{if ne $$name "magento-router"}}{{$$net.IPAddress}}{{end}}{{end}}' "$$id"
+# The address the project's domains get in /etc/hosts: the web container
+# itself where no port is published (PUBLISH_PORTS=no, Linux), this machine
+# everywhere else (the published ports, or the router in proxy mode).
+ifeq ($(PUBLISH_PORTS)-$(HOST_OS),no-linux)
+    HOSTS_ADDR = { $(WEB_IP); }
+else
+    HOSTS_ADDR = echo 127.0.0.1
+endif
+
 myip: check  ## Print the nginx (web) container IP address
-	@$(DC) exec web hostname -i
+	@ip="$$($(WEB_IP))"; \
+	if [[ -n "$$ip" ]]; then echo "$$ip"; else echo "✗ the web container is not running: make up" >&2; exit 1; fi
+
+router:  ## PUBLISH_PORTS=proxy: is the shared router running, and which containers are behind it
+	@bash dockerimages/bin/router.sh status
+
+router-down:  ## PUBLISH_PORTS=proxy: remove the shared router and free ports 80 / 443 (refused while a project runs behind it)
+	@bash dockerimages/bin/router.sh down
 
 subnets:  ## List all Docker network subnets currently in use (debug subnet conflicts)
 	@docker network ls -q 2>/dev/null \
@@ -314,8 +351,8 @@ open: check  ## Open the store in your browser (P=/admin for another page)
 	echo ">> $$url"
 
 sethostip: check  ## Point the project's domains (SITE_HOST, EXTRA_DOMAINS) at it in /etc/hosts (sudo required)
-	@IP="$$($(DC) exec web hostname -i | tr -d '[:space:]')"; \
-	    if [[ -z "$$IP" ]]; then echo "✗ couldn't read web container IP — is it up?"; exit 1; fi; \
+	@IP="$$($(HOSTS_ADDR) | tr -d '[:space:]')"; \
+	    if [[ -z "$$IP" ]]; then echo "✗ couldn't read the web container's IP: is the stack up? (make up)"; exit 1; fi; \
 	    for host in $(ALL_HOSTS); do \
 	        line="[[:space:]]$${host//./\\.}\$$"; \
 	        if grep -qE "$$line" /etc/hosts; then \

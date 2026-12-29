@@ -16,23 +16,28 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `make magento-logs` follows `var/log/system.log` and `exception.log`; `make open` opens the store in your browser (`P=/admin` for another page).
 - `compose.override.yaml` is now the documented place for your own changes to the stack (a service, a port, an environment variable): Docker Compose merges it, `make rebuild-config` leaves it alone, git ignores it.
 - `make check-matrix` compares the compatibility matrix with the releases Magento and MageOS publish, and a weekly CI job runs it: a new release or a PHP version a release does not accept turns the job red.
+- **Several projects at once on macOS, Windows and WSL: `PUBLISH_PORTS=proxy` (experimental).** Where the host cannot reach container IPs, two projects fought over ports 80 and 443. In this mode neither takes them: one small nginx container per machine, the router, listens on `127.0.0.1:80` and `:443` and passes each connection to the project the requested domain belongs to. HTTPS goes through untouched (by the name in the TLS handshake), so every project keeps its own certificate, and the router holds no configuration of any project: a project registers by joining the router's network under its domains. The other services get ports of the project's own on `localhost`, counted from `20000 + DOCKER_SUBNET_BASE * 10` (`make up` prints them). `make up` starts the router when it is missing and refuses a project whose domain or port numbers another one already has; `make router` shows it, `make router-down` removes it; `make doctor` has a `router` check. Never a default: set the key in `.env`, then `make rebuild-config && make up` and `make sethostip`. Tested on Linux with two stores behind one router, not yet on a Mac: see [Several projects at once](README.md#several-projects-at-once).
 - **More domains for one Magento: `EXTRA_DOMAINS`.** A store view or a website on a domain of its own took edits to the nginx vhost, the certificate and the hosts file. Now it is one key in `.env`, `EXTRA_DOMAINS=de.shop.local:german,b2b-shop.local:b2b:website` (each entry `domain[:code[:store|website]]`), followed by `make rebuild-config && make up` and `make sethostip`. nginx serves every domain and hands Magento the run code of the one that was asked for, with Varnish in front or without; the self-signed certificate and the one from `make cert` name them; php-fpm resolves them; `make up` lists them. `make doctor` checks that the store view or website exists and that its base URL is the domain, and prints the `config:set` commands when it is not. The steps are in [docs/INSTALL.md](docs/INSTALL.md#more-domains-multi-store).
 
 ### Changed
 
 - **Xdebug is off by default.** Loaded, it slows every request down whether a debug session runs or not: on a Mage-OS 4.2.0 test store in developer mode a page took 125 ms with Xdebug loaded and 73 ms without. The state is now a key in `.env` (`XDEBUG=off|on`) that the php-fpm entrypoint applies at each start, so it survives `make up` and `make rebuild` (it used to fall back to "on" whenever the container was recreated). `make xdebug-on` / `make xdebug-off` set the key and recreate php-fpm only; the `make up` banner shows the state. A `.env` without the key means `off`, so existing projects get faster too.
-- `make sethostip` writes every domain of the project, and replaces only lines that end in exactly that name (a dot in the domain used to match any character).
+- `make sethostip` writes every domain of the project, and replaces only lines that end in exactly that name (a dot in the domain used to match any character). The address is the web container's IP only where no port is published (`PUBLISH_PORTS=no`) and `127.0.0.1` everywhere else.
+- A `PUBLISH_PORTS` value other than `yes`, `no` or `proxy` stops `make rebuild-config` with a message. Until now it silently published nothing.
 - **OPcache is off for the command line** (`opcache.enable_cli = 0`). A `bin/magento` run cannot reuse another run's cache and only paid for filling one: without Xdebug, `bin/magento cache:status` took 318 ms with it and 183 ms without.
 
 ### Fixed
 
 - **`make xdebug-off` never worked.** It called `docker-php-ext-disable`, which the PHP image does not have, and stopped with error 127; Xdebug stayed loaded. Present since 1.0.0.
+- `make sethostip` on macOS, Windows and WSL wrote the IP of the web container into `/etc/hosts`, an address the host cannot reach there. It writes `127.0.0.1` now, and `make doctor` no longer sends you back to the same command.
 - The `flushfront` shell alias never deleted `pub/static/deployed_version.txt`: its path started with a slash.
 - The README described Xdebug as running in trigger mode. With the container's `XDEBUG_CONFIG` variable it looks for the IDE on every request and command while it is loaded, which is now what the documentation says.
 
 ### Upgrading
 
 - `make rebuild-config && make up` (php-fpm is rebuilt in seconds; the database is kept). Xdebug is then off: `make xdebug-on` when you want to debug, `make xdebug-off` afterwards.
+- macOS, Windows, WSL: run `make sethostip` once more if the project's domain did not open the store. It used to write an address the host cannot reach there.
+- Nothing changes for the ports of an existing project: `PUBLISH_PORTS=proxy` and `EXTRA_DOMAINS` only act when you set them.
 
 ## [1.5.2] - 2026-12-28
 

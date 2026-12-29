@@ -163,9 +163,11 @@ Run `make help` to see the same list grouped and coloured.
 | Command | What it does |
 |---|---|
 | `make myip` | Print the nginx container's IP. |
-| `make sethostip` | Write the project's domains (`SITE_HOST` and those of `EXTRA_DOMAINS`) into `/etc/hosts` (sudo). Re-runs replace the existing lines. |
+| `make sethostip` | Write the project's domains (`SITE_HOST` and those of `EXTRA_DOMAINS`) into `/etc/hosts` (sudo): at the web container's IP where no port is published (`PUBLISH_PORTS=no`), at `127.0.0.1` otherwise. Re-runs replace the existing lines. |
 | `make setdomain DOMAIN=foo.local` | Update `SITE_HOST` in `.env` and re-render `compose.yaml`. Apply with `make up`: no image is rebuilt, the database is kept, the certificate follows the new name. |
 | `make subnets` | List Docker networks with their subnets — handy when debugging subnet conflicts. |
+| `make router` | With `PUBLISH_PORTS=proxy`: is the shared router running, and which projects are behind it. See [Several projects at once](#several-projects-at-once). |
+| `make router-down` | Remove the shared router and free ports 80 and 443. Refused while a project runs behind it; the next `make up` of such a project starts it again. |
 | `make open` | Open the store in your browser. `P=/admin` opens another page. |
 
 ### Magento workflows
@@ -234,7 +236,7 @@ The state is the `XDEBUG` key in `.env`, applied each time `php-fpm` starts, so 
 NOT READY: 2 checks failed.
 ```
 
-What it looks at: `.env` against `compose.yaml` and against the running containers, container health, file ownership, whether Magento starts and its database matches the code, indexers, addresses saved in the database that belong to another place (base URLs, cookie domain: the usual trouble after importing a dump), the extra domains (the store view or website exists and has that address), the search host, whether the domain resolves, three pages, the certificate, Varnish (settings, and a real purge), mail (PHP `mail()` into Mailpit, and a Magento that would send through a real SMTP server), Xdebug.
+What it looks at: `.env` against `compose.yaml` and against the running containers, container health, file ownership, whether Magento starts and its database matches the code, indexers, addresses saved in the database that belong to another place (base URLs, cookie domain: the usual trouble after importing a dump), the extra domains (the store view or website exists and has that address), the search host, whether the domain resolves, the shared router (with `PUBLISH_PORTS=proxy`), three pages, the certificate, Varnish (settings, and a real purge), mail (PHP `mail()` into Mailpit, and a Magento that would send through a real SMTP server), Xdebug.
 
 It changes no setting and no data. With Varnish the page cache is cleaned once, and one test mail goes through Mailpit and is deleted again. The command fails (non-zero exit code) when a check fails, so it also works in a script. It needs `curl` on your machine for the page checks.
 
@@ -303,10 +305,56 @@ Two projects cannot both bind port 80 of your machine. On Linux they do not have
 |---|---|
 | `no` | No host ports. Services answer on their container IPs (`make up` prints them). Several projects run side by side, and nothing is reachable from your LAN. Linux only. |
 | `yes` | The classic ports on `localhost` (80, 443, 3300, 8025, 8080, ...). One such project at a time. |
+| `proxy` | Several projects at once where container IPs cannot be reached: macOS, Windows, WSL. One small router takes ports 80 and 443 for all of them. Experimental, see below. |
 
 `make configure` writes `no` on Linux with a native Docker engine and `yes` everywhere else (macOS, Windows, WSL, Docker Desktop and rootless Docker cannot reach container IPs from the host). A `.env` from before this setting has no such key and keeps publishing, so existing projects behave as they always did. To switch a project: set the key, then `make rebuild-config && make up`.
 
 With `no`, tools that pointed at `localhost` need the new address once: the database client goes to `10.10.X.2:3306`, a Vite setup that hard-codes `localhost:5173` to `10.10.X.7:5173`.
+
+### macOS, Windows, WSL: the shared router (experimental)
+
+`PUBLISH_PORTS=proxy` is never chosen for you. What it does:
+
+- One nginx container per machine, `magento-router`, listens on `127.0.0.1:80` and `127.0.0.1:443`. `make up` starts it when it is missing; it belongs to no project and holds no configuration of any.
+- A project in this mode publishes neither port. Its web container joins the router's network under its domains (`SITE_HOST` and `EXTRA_DOMAINS`), and the router passes each connection to the container that carries the requested name. HTTPS goes through untouched, so every project keeps its own certificate, self-signed or from `make cert`.
+- The other services get ports of the project's own on `localhost`, counted from `20000 + DOCKER_SUBNET_BASE * 10`: database `+0`, phpMyAdmin `+1`, Mailpit `+2` (SMTP `+3`), Varnish `+4`, RabbitMQ UI `+5` (AMQP `+6`), Vite `+7`. With `DOCKER_SUBNET_BASE=5` Mailpit is `http://localhost:20052`. `make up` prints them.
+
+To switch a project:
+
+```bash
+# .env
+PUBLISH_PORTS=proxy
+DOCKER_SUBNET_BASE=10        # macOS / Windows only: a number of its own per project (5, 10, 15, ...)
+```
+
+```bash
+make rebuild-config && make up
+make sethostip                # the domains now point at 127.0.0.1
+```
+
+On macOS and Windows every project was given the same `DOCKER_SUBNET_BASE` (it is not used for a subnet there), and in this mode the number decides the host ports: `make up` stops and names a free one when two projects share it. A project configured with the mode already set (`PUBLISH_PORTS=proxy make configure`, `PUBLISH_PORTS=proxy make new ...`) gets a free number by itself.
+
+Things to know:
+
+- A domain belongs to one running project. `make up` refuses a second project with a domain that is already behind the router.
+- A project with `PUBLISH_PORTS=yes` and the router want the same two ports: stop the one or switch it too.
+- `make router` shows the router and who is behind it. It keeps running when the last project stops; `make router-down` removes it and frees the ports.
+- Docker Desktop for Mac 4.97 and later binds ports 80 and 443 on `127.0.0.1` by itself. Version 4.88 and earlier needs "Allow privileged port mapping" switched on (Settings > Advanced), or the router cannot start.
+- A Vite setup has to tell the browser the new port: `server.hmr.clientPort` (`20000 + DOCKER_SUBNET_BASE * 10 + 7`).
+- Start such a project with `make up` or `make start`, not with a bare `docker compose up`: the make targets create the router and its network first. Without them Compose stops with "network magento-router declared as external, but could not be found".
+- WSL: the browser runs on Windows and reads the Windows hosts file (`C:\Windows\System32\drivers\etc\hosts`), so the line `127.0.0.1 <domain>` goes there; `make sethostip` writes the one inside WSL.
+- Linux does not need it (`no` is simpler and has no router), but it works there too.
+
+It is marked experimental because it has been tested on Linux only, with two stores at once behind one router. If you run it on a Mac or on Windows, an issue saying how it went is welcome.
+
+### macOS: speed
+
+Most of the time a page takes on macOS goes into file access across the boundary between macOS and Docker's Linux machine. What helps, from cheap to costly:
+
+- Docker Desktop: keep VirtioFS, the default, as the file sharing implementation (Settings > General, "Choose file sharing implementation for your containers"). Its synchronized file shares (Pro, Team and Business subscriptions) keep a copy of `httpdocs/` inside the Linux machine and are made for projects of this size, 100,000 files and more.
+- [OrbStack](https://orbstack.dev) is an alternative to Docker Desktop that runs the same `docker compose` files and is known for fast file sharing. Nothing in this stack depends on which of the two you use.
+- PHP checks on every request whether a file changed (`opcache.revalidate_freq = 0` in `dockerimages/config/php-fpm/config/php-fpm.ini`). Raising it to `2` makes PHP look at most every two seconds, at the price of an edit that takes that long to show. The file is mounted, so `docker compose restart php-fpm` applies it. Worth a try; not measured on a Mac yet.
+- Xdebug stays off until you need it (`make xdebug-on`): see [Xdebug](#xdebug).
 
 ## Commands from the host
 
@@ -380,13 +428,13 @@ This was the macOS pain point in my original setup. The initializer detects your
 | varnish | `.10` | 10.10.110.10 |
 | rabbitmq | `.11` | 10.10.110.11 |
 
-The php-fpm container's `extra_hosts` automatically points the local domain at the ingress IP (Varnish if enabled, otherwise nginx) so cron / CLI requests resolve correctly. `make sethostip` reads that IP and writes it into your host's `/etc/hosts`.
+The php-fpm container's `extra_hosts` automatically points the local domain at the ingress IP (Varnish if enabled, otherwise nginx) so cron / CLI requests resolve correctly. With `PUBLISH_PORTS=no`, `make sethostip` writes the web container's IP into your host's `/etc/hosts`.
 
 If you ever hit a subnet conflict later (a VPN comes up, you spin up another project), edit `DOCKER_SUBNET_BASE` in `.env` and run `make rebuild-config && make rebuild`. Use `make subnets` to see what's already taken.
 
-**On macOS / Windows**, the static-IP block is dropped entirely — Docker Desktop ignores `ipv4_address` on user-defined bridges. Containers find each other via Docker's built-in service-name DNS (`db`, `redis`, `php-fpm`, …), and `extra_hosts` uses `host.docker.internal` + `host-gateway`. `make sethostip` still works: it asks the running container for its real IP via `hostname -i` and writes that into `/etc/hosts`.
+**On macOS / Windows**, the static-IP block is dropped entirely: Docker Desktop ignores `ipv4_address` on user-defined bridges. Containers find each other via Docker's built-in service-name DNS (`db`, `redis`, `php-fpm`, …), and `extra_hosts` uses `host.docker.internal` + `host-gateway`. `make sethostip` writes `127.0.0.1` there: a container's own IP cannot be reached from the host, the ports published on `localhost` can (or the router, with `PUBLISH_PORTS=proxy`).
 
-So `make sethostip` is the right command on every OS — the implementation just adapts.
+So `make sethostip` is the right command on every OS: the address it writes follows `PUBLISH_PORTS`.
 
 ## Xdebug
 
@@ -411,19 +459,19 @@ Off means the `zend_extension` is not loaded at all (not just `xdebug.mode=off`)
 
 ## Service URLs
 
-`make up` prints the addresses that apply to your project. Which column that is depends on `PUBLISH_PORTS` in `.env` (see [Several projects at once](#several-projects-at-once)); `X` is `DOCKER_SUBNET_BASE`.
+`make up` prints the addresses that apply to your project. Which column that is depends on `PUBLISH_PORTS` in `.env` (see [Several projects at once](#several-projects-at-once)); `X` is `DOCKER_SUBNET_BASE`, and `P` is `20000 + X * 10` (`20050` for `X = 5`).
 
-| Service | `PUBLISH_PORTS=yes` | `PUBLISH_PORTS=no` (Linux) |
-|---|---|---|
-| Storefront | `https://${SITE_HOST}` | same |
-| Admin | `https://${SITE_HOST}/admin` | same |
-| Mailpit (mail UI) | `http://localhost:8025` | `http://10.10.X.8:8025` |
-| phpMyAdmin | `http://localhost:8080` | `http://10.10.X.9` |
-| Varnish (if enabled) | `http://localhost:8081` | `http://10.10.X.10` |
-| RabbitMQ UI (if enabled) | `http://localhost:15672` | `http://10.10.X.11:15672` |
-| Vite HMR (if Node enabled) | `http://localhost:5173` | `http://10.10.X.7:5173` |
-| MySQL/MariaDB | `localhost:3300` | `10.10.X.2:3306` |
-| Xdebug | `9001` |
+| Service | `PUBLISH_PORTS=yes` | `PUBLISH_PORTS=no` (Linux) | `PUBLISH_PORTS=proxy` |
+|---|---|---|---|
+| Storefront | `https://${SITE_HOST}` | same | same |
+| Admin | `https://${SITE_HOST}/admin` | same | same |
+| Mailpit (mail UI) | `http://localhost:8025` | `http://10.10.X.8:8025` | `http://localhost:P+2` |
+| phpMyAdmin | `http://localhost:8080` | `http://10.10.X.9` | `http://localhost:P+1` |
+| Varnish (if enabled) | `http://localhost:8081` | `http://10.10.X.10` | `http://localhost:P+4` |
+| RabbitMQ UI (if enabled) | `http://localhost:15672` | `http://10.10.X.11:15672` | `http://localhost:P+5` |
+| Vite HMR (if Node enabled) | `http://localhost:5173` | `http://10.10.X.7:5173` | `http://localhost:P+7` |
+| MySQL/MariaDB | `localhost:3300` | `10.10.X.2:3306` | `localhost:P` |
+| Xdebug | `9001` | | |
 
 ## How `make configure` works
 
@@ -507,7 +555,8 @@ To regenerate `compose.yaml` after editing `.env` by hand, run `make rebuild-con
     │   ├── render-compose.sh    # idempotent compose renderer
     │   ├── snapshot.sh          # database snapshots (make snapshot*)
     │   ├── cert.sh              # mkcert certificate (make cert)
-    │   └── doctor.sh            # the checks behind make doctor
+    │   ├── doctor.sh            # the checks behind make doctor
+    │   └── router.sh            # the shared router of PUBLISH_PORTS=proxy
     ├── templates/               # stack presets surfaced by `make presets`
     │   ├── magento-latest.env
     │   ├── magento-current.env
@@ -517,6 +566,7 @@ To regenerate `compose.yaml` after editing `.env` by hand, run `make rebuild-con
         ├── database/            # MariaDB / MySQL tuning
         ├── nginx/               # nginx + 2 vhost templates (direct / varnish), certs/ for HTTPS
         ├── nodejs/              # Node 22 image
+        ├── router/              # nginx.conf of the shared router (PUBLISH_PORTS=proxy)
         ├── php-fpm/             # parametrized PHP-FPM image (PHP_VERSION ARG)
         │   ├── bin/             # install.sh, create-project.sh, sample-data.sh, user-sudoers
         │   ├── config/          # php-fpm.ini, php-fpm.conf, xdebug.ini

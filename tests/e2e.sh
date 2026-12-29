@@ -24,7 +24,10 @@
 # (TMPDIR=~/.cache/bootstrap-e2e make test-e2e).
 # On Linux it publishes nothing on the host and runs next to a project that
 # is up. On macOS / Windows it publishes the usual ports: stop other
-# projects first.
+# projects first, or let it run behind the shared router:
+#   PUBLISH_PORTS=proxy make test-e2e
+# (any OS; ports 80 and 443 of this machine must be free or already the
+# router's. A router this test starts is removed again at the end.)
 #
 # Magento presets download from repo.magento.com, which needs Marketplace
 # keys. Without keys, pass the Mage-OS mirror as the repository:
@@ -61,6 +64,10 @@ command -v docker >/dev/null 2>&1 || { echo "✗ docker is required"; exit 1; }
 command -v curl   >/dev/null 2>&1 || { echo "✗ curl is required"; exit 1; }
 
 W="$(mktemp -d "${TMPDIR:-/tmp}/${PROJECT}.XXXXXX")"
+# PUBLISH_PORTS=proxy: was the router there before this run (then it is not
+# ours to remove), and its network?
+if docker container inspect magento-router >/dev/null 2>&1; then ROUTER_WAS=1; else ROUTER_WAS=0; fi
+if docker network inspect magento-router >/dev/null 2>&1; then ROUTER_NET_WAS=1; else ROUTER_NET_WAS=0; fi
 LOG="$W/e2e.log"
 dc()    { (cd "$W" && docker compose "$@"); }
 mk()    { (cd "$W" && make --no-print-directory "$@"); }
@@ -82,6 +89,12 @@ teardown() {
         docker image ls --format '{{.Repository}}:{{.Tag}}' \
             | grep -E "^${PROJECT}-(php-fpm|web|nodejs|opensearch):" \
             | xargs -r docker image rm >>"$LOG" 2>&1 || true
+        # The router this run started. It stays when another project is
+        # behind it (router.sh refuses), and so does a network in use.
+        if grep -q '^PUBLISH_PORTS=proxy$' "$W/.env" 2>/dev/null && [[ "$ROUTER_WAS" -eq 0 ]]; then
+            bash "$W/dockerimages/bin/router.sh" down >>"$LOG" 2>&1 || true
+            [[ "$ROUTER_NET_WAS" -eq 1 ]] || docker network rm magento-router >>"$LOG" 2>&1 || true
+        fi
     fi
     rm -rf "$W"
 }
@@ -124,6 +137,15 @@ checks_after_up() {
     if [[ -n "$hdi" ]]; then pass "php-fpm resolves host.docker.internal ($hdi)"; else fail "php-fpm cannot resolve host.docker.internal"; fi
     xd="$(dc exec -T php-fpm php -r 'echo extension_loaded("xdebug") ? "on" : "off";' 2>>"$LOG")"
     if [[ "$xd" == off ]]; then pass "Xdebug is off after make up"; else fail "Xdebug is '$xd' after make up (expected off)"; fi
+    # Proxy mode: ports 80 and 443 belong to the router, which knows the project.
+    if [[ "${PUBLISH_PORTS:-yes}" == "proxy" ]]; then
+        bound="$(docker inspect "$(dc ps -q web)" --format '{{len .HostConfig.PortBindings}}' 2>>"$LOG")"
+        if [[ "$bound" == 0 ]] && grep -q "${PROJECT}-web-1" <<<"$(mk router 2>>"$LOG")"; then
+            pass "proxy mode: the web container publishes no port and stands behind the router"
+        else
+            fail "proxy mode: web publishes ${bound:-?} ports, the router says: $(mk router 2>&1 | tr '\n' ' ')"
+        fi
+    fi
 }
 checks_after_create() {
     info "advisory exemptions: $(php_x 'composer config policy.advisories.ignore 2>/dev/null' | tr -d '\n' | cut -c1-300)"
@@ -149,6 +171,11 @@ load_env() {
     if [[ "${PUBLISH_PORTS:-yes}" == "no" ]]; then
         WEB_ADDR="10.10.${DOCKER_SUBNET_BASE}.4"
         MAIL_URL="http://10.10.${DOCKER_SUBNET_BASE}.8:8025"
+    elif [[ "${PUBLISH_PORTS:-yes}" == "proxy" ]]; then
+        # Every request below goes through the router; Mailpit has a host
+        # port of the project's own.
+        WEB_ADDR="127.0.0.1"
+        MAIL_URL="http://localhost:$(( 20000 + DOCKER_SUBNET_BASE * 10 + 2 ))"
     else
         WEB_ADDR="127.0.0.1"
         MAIL_URL="http://localhost:8025"
@@ -424,7 +451,8 @@ printf '%s\n' "$doctor_out" >>"$LOG"
 other="$(grep '^✗' <<<"$doctor_out" | grep -v '^✗ hosts-file' | cut -c1-200)"
 if [[ -z "$other" ]] && grep -q '^✓ pages' <<<"$doctor_out" && grep -q '^✓ mail' <<<"$doctor_out" \
    && grep -q '^✓ database' <<<"$doctor_out" && grep -q '^✓ base-url' <<<"$doctor_out" \
-   && grep -q "^✓ extra-domains .*${EXTRA_HOST} opens the store view second" <<<"$doctor_out"; then
+   && grep -q "^✓ extra-domains .*${EXTRA_HOST} opens the store view second" <<<"$doctor_out" \
+   && { [[ "${PUBLISH_PORTS:-yes}" != "proxy" ]] || grep -q "^✓ router .*${EXTRA_HOST}" <<<"$doctor_out"; }; then
     pass "make doctor finds nothing to repair ($(grep -c '^✓' <<<"$doctor_out") checks pass; the hosts entry is not written here)"
 else
     fail "make doctor reports: ${other:-a missing check}"

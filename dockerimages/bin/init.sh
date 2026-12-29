@@ -767,6 +767,8 @@ RABBITMQ_VERSION="${RABBITMQ_VERSION:-4.3}"
 # the docker0 bridge on the host is the sign of a native engine. Those, and
 # macOS / Windows, keep publishing on localhost. An explicit PUBLISH_PORTS
 # (command line, answers file, existing .env) wins on Linux.
+# "proxy" is never the default and works on every OS: one router container
+# takes ports 80 and 443 for all projects (dockerimages/bin/router.sh).
 default_publish_ports() {
     if [[ "$HOST_OS" == "linux" && -d /sys/class/net/docker0 ]] \
             && ! grep -qi microsoft /proc/version 2>/dev/null; then
@@ -778,11 +780,34 @@ default_publish_ports() {
 case "${PUBLISH_PORTS:-}" in
     n|no|N|NO|false|0)  PUBLISH_PORTS=no ;;
     y|yes|Y|YES|true|1) PUBLISH_PORTS=yes ;;
+    proxy|PROXY)        PUBLISH_PORTS=proxy ;;
     *)                  PUBLISH_PORTS="$(default_publish_ports)" ;;
 esac
-if [[ "$HOST_OS" != "linux" ]]; then PUBLISH_PORTS=yes; fi
+if [[ "$HOST_OS" != "linux" && "$PUBLISH_PORTS" == "no" ]]; then PUBLISH_PORTS=yes; fi
+# In proxy mode the subnet number also sets the project's host ports
+# (20000 + number * 10 + n), so it has to be unique on this machine. On
+# Linux the free-subnet search has seen to that. Elsewhere no subnet is
+# assigned and every project gets the same placeholder: take the first
+# number that no other project's web container carries as its port base.
+pick_port_base() {
+    local taken="" third
+    if command -v docker >/dev/null 2>&1; then
+        taken="$(docker ps -a --filter label=bootstrap.port-base \
+            --format '{{.Label "com.docker.compose.project"}} {{.Label "bootstrap.port-base"}}' 2>/dev/null \
+            | awk -v own="$PROJECT_NAME" '$1 != own { print $2 }' | tr '\n' ' ' || true)"
+    fi
+    for third in "${SUBNET_CANDIDATES[@]}"; do
+        if [[ " $taken " != *" $third "* ]]; then echo "$third"; return; fi
+    done
+    echo "5"
+}
+if [[ "$PUBLISH_PORTS" == "proxy" && "$HOST_OS" != "linux" ]]; then
+    SUBNET_BASE="$(pick_port_base)"
+fi
 if [[ "$PUBLISH_PORTS" == "no" ]]; then
     PORTS_SUMMARY="not published: services answer on 10.10.${SUBNET_BASE}.N (PUBLISH_PORTS=yes for localhost)"
+elif [[ "$PUBLISH_PORTS" == "proxy" ]]; then
+    PORTS_SUMMARY="proxy: the shared router takes 80 and 443, the other services answer on localhost:$(( 20000 + SUBNET_BASE * 10 )) and up"
 else
     PORTS_SUMMARY="published on localhost"
 fi
@@ -904,6 +929,11 @@ HOST_OS=${HOST_OS}
 # Publish service ports on the host (localhost:8080, :8025, :3300, ...).
 # "no" (Linux only) publishes none: every service answers on its container
 # IP, so several projects run side by side and nothing listens on the LAN.
+# "proxy" (every OS, experimental) runs several projects at once where
+# container IPs cannot be reached (macOS, Windows, WSL): one small router
+# container takes ports 80 and 443 for all of them and finds each project
+# by its domain; the other services answer on
+# localhost:<20000 + DOCKER_SUBNET_BASE * 10 + n>.
 # \`make up\` prints the addresses. Change, then \`make rebuild-config && make up\`.
 PUBLISH_PORTS=${PUBLISH_PORTS}
 
@@ -923,6 +953,8 @@ HOST_GID=${HOST_GID}
 # Container IPs are derived: db=.2 redis=.3 web=.4 php-fpm=.5 opensearch=.6
 # nodejs=.7 mailpit=.8 phpmyadmin=.9 varnish=.10 rabbitmq=.11
 # Edit and run \`make rebuild-config\` if you hit a subnet conflict.
+# With PUBLISH_PORTS=proxy the number also sets the host ports of this
+# project (20000 + number * 10 + n), so each project needs its own.
 DOCKER_SUBNET_BASE=${SUBNET_BASE}
 
 # DB credentials (used by both Compose env vars and \`make install\`)

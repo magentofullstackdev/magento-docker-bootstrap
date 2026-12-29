@@ -75,7 +75,11 @@ FLAVOUR="$(env_value FLAVOUR)"
 USE_VARNISH="$(env_value USE_VARNISH)"
 PUBLISH_PORTS="$(env_value PUBLISH_PORTS)"
 HOST_OS="$(env_value HOST_OS)"
-[[ "$PUBLISH_PORTS" == "no" && "$HOST_OS" == "linux" ]] || PUBLISH_PORTS="yes"
+if [[ "$PUBLISH_PORTS" != "proxy" ]]; then
+    [[ "$PUBLISH_PORTS" == "no" && "$HOST_OS" == "linux" ]] || PUBLISH_PORTS="yes"
+fi
+# The network of the router all projects in proxy mode share (router.sh).
+ROUTER="magento-router"
 # Extra domains: "domain[:code[:store|website]]", comma separated.
 # EXTRA_SPEC keeps the ones that name a code, as "domain:code:type".
 EXTRA_HOSTS=()
@@ -125,12 +129,19 @@ fi
 unhealthy=""
 detached=""
 web_ip=""
+web_name=""
 for id in $(dc ps -q); do
+    # The address on the project's own network: in proxy mode the web
+    # container has a second one, on the router's.
     read -r name health ip < <(docker inspect "$id" --format \
-        '{{index .Config.Labels "com.docker.compose.service"}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}')
+        '{{index .Config.Labels "com.docker.compose.service"}} {{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}} {{range $network, $at := .NetworkSettings.Networks}}{{if ne $network "'"$ROUTER"'"}}{{$at.IPAddress}}{{end}}{{end}}')
     [[ "$health" == "healthy" || "$health" == "none" ]] || unhealthy+="${name} (${health}) "
     [[ -n "${ip:-}" ]] || detached+="${name} "
-    [[ "$name" == "web" ]] && web_ip="${ip:-}"
+    if [[ "$name" == "web" ]]; then
+        web_ip="${ip:-}"
+        web_name="$(docker inspect "$id" --format '{{.Name}}')"
+        web_name="${web_name#/}"
+    fi
 done
 if [[ -n "$detached" ]]; then
     bad containers "without a network address: ${detached% }" "make stop && make up"
@@ -462,8 +473,39 @@ else
 fi
 
 # ---- reaching the store from this machine ---------------------------------
-# Without published ports the web container answers on its own address.
+# Without published ports the web container answers on its own address. In
+# proxy mode the router answers for every project and finds this one by its
+# domains: it has to run, see the web container, and no other running
+# project may carry one of the domains.
+router_down=""
 if [[ "$PUBLISH_PORTS" == "no" ]]; then web_addr="$web_ip"; else web_addr="127.0.0.1"; fi
+if [[ "$PUBLISH_PORTS" == "proxy" ]]; then
+    router_at="$(docker port "$ROUTER" 443/tcp 2>/dev/null | head -n 1 || true)"
+    behind="$(docker network inspect -f '{{range .Containers}}{{.Name}} {{end}}' "$ROUTER" 2>/dev/null || true)"
+    if [[ -z "$router_at" ]]; then
+        router_down=1
+        bad router "the router of PUBLISH_PORTS=proxy does not run: nothing answers on ports 80 and 443 of this machine" "make up"
+    elif [[ " $behind " != *" $web_name "* ]]; then
+        router_down=1
+        bad router "the web container is not on the router's network, so the router cannot find this project" "make rebuild-config && make up"
+    else
+        # shellcheck disable=SC2086
+        others="$(docker inspect $behind --format \
+            '{{with index .Config.Labels "com.docker.compose.project"}}{{.}}{{else}}{{$.Name}}{{end}} {{range (index .NetworkSettings.Networks "'"$ROUTER"'").Aliases}}{{.}} {{end}}' 2>/dev/null \
+            | sed 's#^/##' | awk -v own="$(env_value COMPOSE_PROJECT_NAME)" 'NF > 1 && $1 != own' || true)"
+        shared=""
+        for domain in $DOMAINS; do
+            line="$(grep -m1 -F " ${domain} " <<<"${others} " || true)"
+            [[ -z "$line" ]] || shared+="${domain} (${line%% *}), "
+        done
+        if [[ -n "$shared" ]]; then
+            bad router "another running project carries the same domain, and the router cannot tell them apart: ${shared%, }" \
+                "make stop      (in the folder of that project; or another domain here: make setdomain DOMAIN=<name>, or EXTRA_DOMAINS in .env)"
+        else
+            ok router "answers on ${web_addr}, ports 80 and 443, and finds this project by ${DOMAINS// /, }"
+        fi
+    fi
+fi
 
 resolve() {
     if command -v getent >/dev/null 2>&1; then
@@ -500,6 +542,8 @@ fi
 admin="$(fact admin)"
 if ! command -v curl >/dev/null 2>&1; then
     note pages "curl is not installed on this machine: pages, certificate trust and Varnish are not checked"
+elif [[ -n "$router_down" ]]; then
+    note pages "not checked, nor the certificate and Varnish: the router has to work first (see router above)"
 else
     resolve_args=()
     for domain in $DOMAINS; do resolve_args+=(--resolve "${domain}:443:${web_addr}"); done

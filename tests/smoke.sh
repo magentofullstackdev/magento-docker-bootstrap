@@ -473,6 +473,182 @@ else
     info "PUBLISH_PORTS=no is Linux only - skipped on $(uname -s)"
 fi
 
+# ---- PUBLISH_PORTS=proxy ---------------------------------------------------
+# The project leaves ports 80 and 443 to the router all projects share and
+# joins its network under its domains; the other services get host ports of
+# the project's own on 127.0.0.1 (20000 + DOCKER_SUBNET_BASE * 10 + n). It
+# is the one mode besides "yes" that a host other than Linux keeps.
+# full-stack.env has every optional service and extra domains.
+hdr "host ports: PUBLISH_PORTS=proxy"
+rm -f "$REPO_ROOT/.env" "$REPO_ROOT/compose.yaml"
+sed 's/^PUBLISH_PORTS=.*/PUBLISH_PORTS=proxy/' "$FIXTURES_DIR/full-stack.env" > /tmp/smoke-proxy.env
+if ! CONFIG_FILE=/tmp/smoke-proxy.env bash dockerimages/bin/init.sh > /tmp/smoke-configure.log 2>&1; then
+    fail "ports-proxy (configure failed)"
+    sed 's/^/    /' /tmp/smoke-configure.log
+elif [[ "$HAS_YAML" -eq 0 ]]; then
+    info "pyyaml not available - structure of the proxy mode not checked"
+elif python3 -c "
+import yaml
+d = yaml.safe_load(open('compose.yaml'))
+env = dict(l.rstrip().split('=', 1) for l in open('.env') if '=' in l and not l.startswith('#'))
+assert env['PUBLISH_PORTS'] == 'proxy', 'configure did not keep PUBLISH_PORTS=proxy'
+svc = d['services']
+first = 20000 + int(env['DOCKER_SUBNET_BASE']) * 10
+want = {
+    'db': [f'127.0.0.1:{first}:3306'],
+    'phpmyadmin': [f'127.0.0.1:{first + 1}:80'],
+    'mailpit': [f'127.0.0.1:{first + 3}:1025', f'127.0.0.1:{first + 2}:8025'],
+    'varnish': [f'127.0.0.1:{first + 4}:80'],
+    'rabbitmq': [f'127.0.0.1:{first + 6}:5672', f'127.0.0.1:{first + 5}:15672'],
+    'nodejs': [f'127.0.0.1:{first + 7}:5173'],
+}
+got = {n: c['ports'] for n, c in svc.items() if 'ports' in c}
+assert got == want, f'host ports are {got}, expected {want}'
+domains = [env['SITE_HOST']] + [e.split(':')[0] for e in env['EXTRA_DOMAINS'].split(',') if e]
+nets = svc['web']['networks']
+assert set(nets) == {env['PROJECT_NAME'] + '-network', 'magento-router'}, f'web is on {sorted(nets)}'
+for name, net in nets.items():
+    assert net['aliases'] == domains, f'web carries {net.get(\"aliases\")} on {name}, expected {domains}'
+assert d['networks']['magento-router'] == {'external': True}, 'the router network must be external'
+assert svc['web']['labels']['bootstrap.port-base'] == env['DOCKER_SUBNET_BASE'], 'web does not carry the port base'
+assert svc['php-fpm']['extra_hosts'] == ['host.docker.internal:host-gateway'], 'php-fpm must find the domains through the aliases of web'
+" 2> /tmp/smoke-yaml.log; then
+    pass "ports-proxy (web on the router network under its domains, no port 80 / 443, the other services on 127.0.0.1)"
+    # Off Linux "no" turns into "yes", "proxy" stays.
+    sed -i.bak 's/^HOST_OS=.*/HOST_OS=mac/' .env && rm -f .env.bak
+    if bash dockerimages/bin/render-compose.sh > /tmp/smoke-configure.log 2>&1 \
+       && grep -q '^  magento-router:' compose.yaml && grep -q '"127.0.0.1:20' compose.yaml \
+       && ! grep -q 'ipv4_address\|"443:443"' compose.yaml; then
+        pass "ports-proxy on a host that is not Linux (kept, without static addresses)"
+    else
+        fail "ports-proxy on a host that is not Linux (the render dropped it)"
+    fi
+    sed -i.bak 's/^PUBLISH_PORTS=.*/PUBLISH_PORTS=no/' .env && rm -f .env.bak
+    if bash dockerimages/bin/render-compose.sh > /tmp/smoke-configure.log 2>&1 && grep -q '"443:443"' compose.yaml; then
+        pass "ports-no on a host that is not Linux (ports are published instead)"
+    else
+        fail "ports-no on a host that is not Linux (expected the ports of PUBLISH_PORTS=yes)"
+    fi
+    sed -i.bak 's/^PUBLISH_PORTS=.*/PUBLISH_PORTS=maybe/' .env && rm -f .env.bak
+    if ! bash dockerimages/bin/render-compose.sh > /tmp/smoke-configure.log 2>&1 \
+       && grep -q "PUBLISH_PORTS in .env is 'maybe'" /tmp/smoke-configure.log; then
+        pass "ports: an unknown PUBLISH_PORTS value stops the render"
+    else
+        fail "ports: PUBLISH_PORTS=maybe was accepted"
+    fi
+else
+    fail "ports-proxy (compose.yaml is not what the proxy mode needs)"
+    sed 's/^/    /' /tmp/smoke-yaml.log
+fi
+
+# `make configure` on a host that is not Linux (a stand-in for uname says
+# so): "proxy" has to survive there, "no" has not.
+mkdir -p /tmp/smoke-fake-bin
+printf '#!/bin/sh\nif [ "$1" = "-s" ]; then echo Darwin; else exec /usr/bin/uname "$@"; fi\n' > /tmp/smoke-fake-bin/uname
+chmod +x /tmp/smoke-fake-bin/uname
+got=""
+for value in proxy no; do
+    rm -f "$REPO_ROOT/.env" "$REPO_ROOT/compose.yaml"
+    env PATH="/tmp/smoke-fake-bin:$PATH" PUBLISH_PORTS="$value" CONFIG_FILE="$FIXTURES_DIR/minimal.env" \
+        bash dockerimages/bin/init.sh > /tmp/smoke-configure.log 2>&1 || true
+    got+="$(grep -E '^(HOST_OS|PUBLISH_PORTS)=' .env 2>/dev/null | paste -sd' ' -); "
+done
+rm -rf /tmp/smoke-fake-bin
+if [[ "$got" == "HOST_OS=mac PUBLISH_PORTS=proxy; HOST_OS=mac PUBLISH_PORTS=yes; " ]]; then
+    pass "configure on a host that is not Linux keeps PUBLISH_PORTS=proxy and turns no into yes"
+else
+    fail "configure on a host that is not Linux (got: ${got})"
+fi
+
+# Full mode: the same project for real, behind the router. A router that is
+# already there (yours) is used and left alone; one this test starts is
+# removed again, with its network.
+run_proxy_stack() {
+    local router_was network_was first domains d got want out entry c t
+    hdr "PUBLISH_PORTS=proxy: a project behind the shared router"
+    if docker container inspect magento-router > /dev/null 2>&1; then router_was=1; else router_was=0; fi
+    if docker network inspect magento-router > /dev/null 2>&1; then network_was=1; else network_was=0; fi
+    if [[ "$router_was" -eq 0 ]] && { (exec 3<>/dev/tcp/127.0.0.1/443) 2>/dev/null || (exec 3<>/dev/tcp/127.0.0.1/80) 2>/dev/null; }; then
+        info "port 80 or 443 of this machine is taken - the router cannot start here, skipped"
+        return
+    fi
+    if [[ -e httpdocs/pub ]]; then
+        info "httpdocs/pub exists - skipped"
+        return
+    fi
+    rm -f "$REPO_ROOT/.env" "$REPO_ROOT/compose.yaml"
+    docker compose -p smoketest down -v --remove-orphans 2>/dev/null || true
+    if ! CONFIG_FILE=/tmp/smoke-proxy.env bash dockerimages/bin/init.sh > /tmp/smoke-configure.log 2>&1; then
+        fail "proxy (configure failed)"
+        return
+    fi
+    first=$(( 20000 + $(sed -n 's/^DOCKER_SUBNET_BASE=//p' .env) * 10 ))
+    if ! make --no-print-directory up > /tmp/smoke-up.log 2>&1; then
+        fail "proxy (make up failed)"
+        tail -30 /tmp/smoke-up.log | sed 's/^/    /'
+    else
+        pass "proxy: make up starts the router and the project"
+        mkdir httpdocs/pub
+        printf '%s\n' '<?php echo "run=", $_SERVER["MAGE_RUN_CODE"] ?? "", "|", $_SERVER["MAGE_RUN_TYPE"] ?? "";' > httpdocs/pub/health_check.php
+        # From this machine, through the router: HTTPS by the name in the
+        # TLS hello, HTTP by the Host header.
+        domains="smoketest.local"
+        want="run=|"
+        IFS=',' read -r -a entries <<< "$(sed -n 's/^EXTRA_DOMAINS=//p' .env)"
+        for entry in "${entries[@]}"; do
+            IFS=':' read -r d c t <<< "$entry"
+            domains+=" $d"
+            want+=" run=${c}|${c:+${t:-store}}"
+        done
+        got=""
+        for d in $domains; do
+            got+=" $(curl -sk --max-time 20 --resolve "${d}:443:127.0.0.1" "https://${d}/health_check.php" 2>/dev/null || true)"
+        done
+        if [[ "${got# }" == "$want" ]]; then
+            pass "proxy: the router sends each domain to the project over HTTPS (${want})"
+        else
+            fail "proxy (HTTPS through the router: got '${got# }', expected '${want}')"
+            docker logs --tail 10 magento-router 2>&1 | sed 's/^/    /'
+        fi
+        got="$(curl -s --max-time 20 --resolve "smoketest.local:80:127.0.0.1" "http://smoketest.local/health_check.php" 2>/dev/null || true)"
+        out="$(curl -s --max-time 20 -o /dev/null -w '%{http_code}' -H 'Host: nobody-smoketest.test' http://127.0.0.1/ 2>/dev/null || true)"
+        if [[ "$got" == "run=|" && "$out" == "502" ]]; then
+            pass "proxy: HTTP reaches the project too, and a domain nobody carries gets a 502"
+        else
+            fail "proxy (HTTP through the router: got '${got}', and ${out} for an unknown domain)"
+        fi
+        rm -f httpdocs/pub/health_check.php
+        rmdir httpdocs/pub
+        # The other services: on ports of the project's own, as the banner says.
+        got="$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$(( first + 2 ))/" 2>/dev/null || true)"
+        if [[ "$got" == "200" ]] && grep -q "http://localhost:$(( first + 2 ))\$" /tmp/smoke-up.log \
+           && [[ "$(docker inspect "$(docker compose ps -q web)" --format '{{len .HostConfig.PortBindings}}' 2>/dev/null)" == 0 ]]; then
+            pass "proxy: Mailpit answers on localhost:$(( first + 2 )), the web container publishes no port"
+        else
+            fail "proxy (Mailpit on :$(( first + 2 )) answers '${got}', or the banner / the web ports are wrong)"
+        fi
+        if out="$(make --no-print-directory router 2>&1)" && grep -q 'smoketest-web-1' <<< "$out" \
+           && ! make --no-print-directory router-down > /dev/null 2>&1; then
+            pass "proxy: make router lists the project, make router-down refuses while it runs"
+        else
+            fail "proxy (make router: '${out}', or make router-down removed a router in use)"
+        fi
+    fi
+    docker compose down -v --remove-orphans > /dev/null 2>&1 || true
+    if [[ "$router_was" -eq 0 ]]; then
+        if make --no-print-directory router-down > /dev/null 2>&1 && ! docker container inspect magento-router > /dev/null 2>&1; then
+            pass "proxy: make router-down removes the router once nothing runs behind it"
+        else
+            fail "proxy (make router-down left the router behind)"
+            docker rm -f magento-router > /dev/null 2>&1 || true
+        fi
+        [[ "$network_was" -eq 1 ]] || docker network rm magento-router > /dev/null 2>&1 || true
+    fi
+}
+if [[ "$MODE" == "--full" && "$HAS_DOCKER" -eq 1 ]]; then
+    run_proxy_stack || true
+fi
+
 # ---- re-configure over an existing .env ----------------------------------
 # `make configure` on a checkout that already has a .env must re-derive the
 # cache / Varnish / Composer tags from the matrix instead of inheriting the

@@ -43,11 +43,27 @@ RABBITMQ_VERSION="${RABBITMQ_VERSION:-4.3}"
 # Host ports. A .env from before this key keeps publishing them, as it
 # always did; `make configure` picks "no" on Linux for new setups. "no" only
 # works where the host can reach container IPs, which rules out Docker
-# Desktop (macOS, Windows).
+# Desktop (macOS, Windows). "proxy" is the answer for those: the project
+# takes neither port 80 nor 443, a router shared by all projects does and
+# finds each one by its domain (dockerimages/bin/router.sh), and the other
+# services get host ports of their own on 127.0.0.1.
 PUBLISH_PORTS="${PUBLISH_PORTS:-yes}"
+case "$PUBLISH_PORTS" in
+    yes|no|proxy) ;;
+    *) echo "✗ PUBLISH_PORTS in .env is '${PUBLISH_PORTS}': expected yes, no or proxy" >&2; exit 1 ;;
+esac
 if [[ "$PUBLISH_PORTS" == "no" && "${HOST_OS:-}" != "linux" ]]; then
-    echo "!  PUBLISH_PORTS=no ignored: container IPs are reachable from the host on Linux only" >&2
+    echo "!  PUBLISH_PORTS=no ignored: container IPs are reachable from the host on Linux only (PUBLISH_PORTS=proxy runs several projects at once here)" >&2
     PUBLISH_PORTS="yes"
+fi
+# Proxy mode: the network the router listens on, and the first host port of
+# this project. The subnet number is unique per project, so the ports are.
+ROUTER_NETWORK="magento-router"
+PORT_BASE=""
+if [[ "$PUBLISH_PORTS" == "proxy" ]]; then
+    [[ "$DOCKER_SUBNET_BASE" =~ ^[0-9]{1,3}$ ]] \
+        || { echo "✗ DOCKER_SUBNET_BASE in .env is '${DOCKER_SUBNET_BASE}': expected a number from 5 to 250" >&2; exit 1; }
+    PORT_BASE=$(( 20000 + 10#$DOCKER_SUBNET_BASE * 10 ))
 fi
 export CACHE_ENGINE REDIS_VERSION VALKEY_VERSION VARNISH_VERSION N98_VERSION COMPOSER_VERSION HOST_UID HOST_GID
 export USE_RABBITMQ RABBITMQ_VERSION PUBLISH_PORTS
@@ -184,28 +200,71 @@ render_network() {
     fi
 }
 
-# Host ports of a service. With PUBLISH_PORTS=no none are published: every
-# service is reached on its container IP instead, so several projects run
-# side by side and nothing listens on the machine's network interfaces.
+# Host ports of a service. Each argument is "host:container" or "container",
+# with "@n" on the ones that keep a host port in proxy mode.
+#   yes    as written, on every interface
+#   no     none: every service is reached on its container IP instead, so
+#          several projects run side by side and nothing listens on the
+#          machine's network interfaces
+#   proxy  only the "@n" ones, on 127.0.0.1:<PORT_BASE + n>
 render_ports() {
-    [[ "$PUBLISH_PORTS" == "yes" ]] || return 0
-    local port
-    echo "    ports:"
-    for port in "$@"; do
-        echo "      - \"${port}\""
+    local spec slot lines=""
+    for spec in "$@"; do
+        slot=""
+        if [[ "$spec" == *@* ]]; then slot="${spec##*@}"; spec="${spec%@*}"; fi
+        if [[ "$PUBLISH_PORTS" == "yes" ]]; then
+            lines+="      - \"${spec}\""$'\n'
+        elif [[ "$PUBLISH_PORTS" == "proxy" && -n "$slot" ]]; then
+            lines+="      - \"127.0.0.1:$(( PORT_BASE + slot )):${spec##*:}\""$'\n'
+        fi
     done
+    [[ -z "$lines" ]] || printf '    ports:\n%s' "$lines"
+}
+
+# Networks of the web container. In proxy mode it sits on the project's
+# network under its domains (php-fpm, cron and the command line reach the
+# store by name) and on the router's network under the same names, which is
+# how the router finds it.
+render_web_network() {
+    if [[ "$PUBLISH_PORTS" != "proxy" ]]; then
+        render_network web WEB_IP
+        return 0
+    fi
+    local net domain
+    echo "    networks:"
+    for net in "${PROJECT_NAME}-network" "$ROUTER_NETWORK"; do
+        echo "      ${net}:"
+        if [[ "$HOST_OS" == "linux" && "$net" != "$ROUTER_NETWORK" ]]; then
+            echo "        ipv4_address: ${WEB_IP}"
+        fi
+        echo "        aliases:"
+        for domain in "$SITE_HOST" ${EXTRA_HOSTS[@]+"${EXTRA_HOSTS[@]}"}; do
+            echo "          - ${domain}"
+        done
+    done
+    # Lets the other projects on this machine see which host ports are taken.
+    cat <<EOF
+    labels:
+      bootstrap.port-base: "${DOCKER_SUBNET_BASE}"
+EOF
 }
 
 # extra_hosts: php-fpm needs to reach SITE_HOST and the extra domains. On
 # Linux point at varnish/web static IP so cron, CLI etc. resolve them; on
-# Mac use host-gateway.
+# Mac use host-gateway. In proxy mode the web container carries the domains
+# as network aliases instead (render_web_network), on every OS.
 # host.docker.internal is Xdebug's client_host. Docker Desktop provides the
 # name by itself, a Linux engine does not: without the entry every PHP run
 # waits for a lookup that fails (XDEBUG_CONFIG below makes Xdebug look for
 # the IDE on each request), which costs seconds behind a slow resolver.
 render_php_extra_hosts() {
     local domain
-    if [[ "$HOST_OS" == "linux" ]]; then
+    if [[ "$PUBLISH_PORTS" == "proxy" ]]; then
+        cat <<EOF
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+EOF
+    elif [[ "$HOST_OS" == "linux" ]]; then
         local target_ip
         if [[ "$USE_VARNISH" == "yes" ]]; then target_ip="$VARNISH_IP"; else target_ip="$WEB_IP"; fi
         cat <<EOF
@@ -248,7 +307,7 @@ cat <<EOF
 # Varnish   : ${USE_VARNISH}    Node.js: ${USE_NODE}
 # RabbitMQ  : ${USE_RABBITMQ}
 # Host OS   : ${HOST_OS}        Static IPs: $([[ "$HOST_OS" == linux ]] && echo "yes (${DOCKER_SUBNET})" || echo no)
-# Host ports: ${PUBLISH_PORTS}
+# Host ports: ${PUBLISH_PORTS}$([[ "$PUBLISH_PORTS" == proxy ]] && echo " (80 and 443 through the shared router, the other services on 127.0.0.1:${PORT_BASE} and up)")
 # =====================================================================
 services:
   db:
@@ -266,7 +325,7 @@ EOF
 # Over TCP on purpose: while the image initialises a new data directory its
 # temporary server listens on the socket only, so the service turns healthy
 # when the real server is up and not before.
-render_ports "3300:3306"
+render_ports "3300:3306@0"
 render_healthcheck "['CMD-SHELL', 'MYSQL_PWD=\"\$\$MYSQL_ROOT_PASSWORD\" ${DB_ADMIN} ping -h 127.0.0.1 -uroot --silent']"
 render_network db DB_IP
 
@@ -339,7 +398,7 @@ cat <<EOF
       USE_VARNISH: "${USE_VARNISH}"
 EOF
 render_ports "80:80" "443:443"
-render_network web WEB_IP
+render_web_network
 
 cat <<EOF
 
@@ -442,7 +501,7 @@ cat <<EOF
       MP_SMTP_AUTH_ACCEPT_ANY: "1"
       MP_SMTP_AUTH_ALLOW_INSECURE: "1"
 EOF
-render_ports "1025:1025" "8025:8025"
+render_ports "1025:1025@3" "8025:8025@2"
 render_healthcheck "['CMD', '/mailpit', 'readyz']" 12
 render_network mailpit MAIL_IP mailhog
 
@@ -459,7 +518,7 @@ cat <<EOF
     depends_on:
       - db
 EOF
-render_ports "8080:80"
+render_ports "8080:80@1"
 render_network phpmyadmin PMA_IP
 
 # Optional: Node.js
@@ -479,7 +538,7 @@ cat <<EOF
     volumes:
       - ./httpdocs:/var/www/html
 EOF
-render_ports "5173:5173"
+render_ports "5173:5173@7"
 render_network nodejs NODE_IP
 fi
 
@@ -508,7 +567,7 @@ cat <<EOF
       - ./dockerimages/config/varnish/default.vcl:/etc/varnish/default.vcl
     command: "-p default_keep=36000 -p default_ttl=36000 -p default_grace=36000 -f /etc/varnish/default.vcl -s malloc,1G"
 EOF
-render_ports "8081:80"
+render_ports "8081:80@4"
 render_network varnish VARNISH_IP
 fi
 
@@ -527,7 +586,7 @@ cat <<EOF
       RABBITMQ_DEFAULT_USER: magento
       RABBITMQ_DEFAULT_PASS: magento
 EOF
-render_ports "5672:5672" "15672:15672"
+render_ports "5672:5672@6" "15672:15672@5"
 render_healthcheck "['CMD', 'rabbitmq-diagnostics', '-q', 'ping']" 60 20s
 render_network rabbitmq RABBITMQ_IP
 fi
@@ -552,6 +611,15 @@ else
 cat <<EOF
     ipam:
       driver: default
+EOF
+fi
+
+if [[ "$PUBLISH_PORTS" == "proxy" ]]; then
+cat <<EOF
+  # Created by dockerimages/bin/router.sh (make up does it), shared by
+  # every project in proxy mode.
+  ${ROUTER_NETWORK}:
+    external: true
 EOF
 fi
 
