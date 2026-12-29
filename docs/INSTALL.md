@@ -154,7 +154,10 @@ Finally:
 
 ```bash
 make sethostip
+make doctor
 ```
+
+`make doctor` matters most here. A dump keeps the addresses of the place it came from, and the import does not rewrite them: base URLs (the store then redirects to the live domain), the cookie domain (logins do not stick), the search host, sometimes a real SMTP server. It lists each one it finds with the command that repairs it.
 
 You're up.
 

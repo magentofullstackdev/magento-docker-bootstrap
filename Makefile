@@ -191,7 +191,7 @@ cert: check  ## Browser-trusted HTTPS for the local domain (needs mkcert on the 
 	@DC="$(DC)" bash dockerimages/bin/cert.sh install
 
 ##@ Container lifecycle (mirrors the original `project` script)
-.PHONY: init up start stop restart kill rebuild build update logs ps ensure-volumes
+.PHONY: init up start stop restart kill rebuild build update logs magento-logs ps ensure-volumes
 init: check ensure-volumes ensure-cert  ## Build with --no-cache and start (use after first `configure`)
 	@$(DC) build --no-cache
 	@$(DC) up -d --remove-orphans $(WAIT) || $(WAIT_HINT)
@@ -239,6 +239,9 @@ build: check  ## Build images (with cache)
 logs:  ## Tail logs from all containers
 	@$(DC) logs -f --tail=200
 
+magento-logs:  ## Follow Magento's own logs (var/log/system.log and exception.log)
+	@tail -n 20 -F httpdocs/var/log/system.log httpdocs/var/log/exception.log
+
 ps:  ## Show container status
 	@$(DC) ps
 
@@ -257,7 +260,7 @@ db: check  ## Open bash inside the database container as root
 	@$(DC) exec --user root db bash
 
 ##@ Networking helpers
-.PHONY: myip sethostip setdomain subnets check-images
+.PHONY: myip sethostip setdomain subnets check-images check-matrix open
 myip: check  ## Print the nginx (web) container IP address
 	@$(DC) exec web hostname -i
 
@@ -283,6 +286,18 @@ check-images:  ## Query Docker Hub for available OpenSearch versions (handy when
 	    echo ""; \
 	    echo "(install 'jq' for prettier output with timestamps)"; \
 	fi
+
+check-matrix:  ## Compare the compatibility matrix with the releases upstream publishes (for maintainers; needs python3)
+	@python3 tests/check-matrix.py
+
+open: check  ## Open the store in your browser (P=/admin for another page)
+	@url="https://$(SITE_HOST)$(or $(call cli,P),/)"; \
+	if command -v wslview >/dev/null 2>&1; then wslview "$$url"; \
+	elif command -v xdg-open >/dev/null 2>&1; then (xdg-open "$$url" >/dev/null 2>&1 &); \
+	elif command -v open >/dev/null 2>&1; then open "$$url"; \
+	elif command -v explorer.exe >/dev/null 2>&1; then explorer.exe "$$url" || true; \
+	else echo "!  no way to open a browser found on this machine"; fi; \
+	echo ">> $$url"
 
 sethostip: check  ## Add `<web-IP> $(SITE_HOST)` to /etc/hosts (sudo required)
 	@IP="$$($(DC) exec web hostname -i | tr -d '[:space:]')"; \
@@ -336,7 +351,7 @@ composer-install: check  ## Run composer install inside the php-fpm container
 	@$(PHP_EXEC) bash -c 'cd /var/www/html && composer install'
 
 ##@ Day-to-day shortcuts
-.PHONY: cache-flush reindex compile static-deploy
+.PHONY: cache-flush reindex compile static-deploy purge
 cache-flush: check  ## bin/magento cache:flush
 	@$(PHP_EXEC) bash -c 'cd /var/www/html && bin/magento cache:flush'
 
@@ -348,6 +363,20 @@ compile: check  ## setup:upgrade + setup:di:compile
 
 static-deploy: check  ## setup:static-content:deploy -f
 	@$(PHP_EXEC) bash -c 'cd /var/www/html && bin/magento setup:static-content:deploy -f'
+
+# Only what Magento builds again by itself; your code, media and
+# configuration are not touched. A production store cannot rebuild on
+# demand, so it is left alone.
+purge: check  ## Delete what Magento rebuilds by itself: generated code, preprocessed and static view files, caches
+	@$(PHP_EXEC) bash -c 'set -e; cd /var/www/html; \
+	    if grep -qE "MAGE_MODE.*production" app/etc/env.php 2>/dev/null; then \
+	        echo "✗ the store is in production mode and does not rebuild these files on demand. After a change: make compile && make static-deploy" >&2; \
+	        exit 1; \
+	    fi; \
+	    rm -rf generated/code generated/metadata var/cache var/page_cache var/view_preprocessed; \
+	    if [[ -d pub/static ]]; then find pub/static -mindepth 1 -maxdepth 1 ! -name .htaccess -exec rm -rf {} +; fi; \
+	    if [[ -f app/etc/env.php ]]; then bin/magento cache:flush >/dev/null; fi; \
+	    echo "✓ purged: generated/code, generated/metadata, var/cache, var/page_cache, var/view_preprocessed, pub/static; caches flushed"'
 
 ##@ Database snapshots (restore points; `kill` / `rebuild` / `clean-all` take one automatically)
 .PHONY: snapshot snapshots snapshot-restore
@@ -372,6 +401,10 @@ redis-flush: check  ## Flush all Redis databases
 	@$(DC) exec redis redis-cli FLUSHALL
 
 ##@ Debugging
+.PHONY: doctor
+doctor:  ## Is the project ready to use? One line per check, every failed one with its repair
+	@DC="$(DC)" bash dockerimages/bin/doctor.sh
+
 # Xdebug is off unless XDEBUG=on in .env: loaded, it slows every request
 # down even when nobody debugs. The php-fpm entrypoint applies the key at
 # each start, so the state survives `make up` and `make rebuild`. The

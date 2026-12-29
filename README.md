@@ -146,6 +146,7 @@ Run `make help` to see the same list grouped and coloured.
 | `make kill` | Stop and remove containers **and volumes**. Destroys the DB, after saving it as an automatic [snapshot](#database-snapshots). |
 | `make rebuild` | `kill` + `build --no-cache` + `up`. Full reset. Destroys the DB, after the same automatic snapshot. |
 | `make logs` | Tail all logs. |
+| `make magento-logs` | Follow Magento's own logs: `var/log/system.log` and `exception.log`. |
 | `make ps` | Container status. |
 
 ### Shells
@@ -165,6 +166,7 @@ Run `make help` to see the same list grouped and coloured.
 | `make sethostip` | Append `<web-IP> $SITE_HOST` to `/etc/hosts` (sudo). Re-runs replace the existing line. |
 | `make setdomain DOMAIN=foo.local` | Update `SITE_HOST` in `.env` and re-render `compose.yaml`. Apply with `make up`: no image is rebuilt, the database is kept, the certificate follows the new name. |
 | `make subnets` | List Docker networks with their subnets — handy when debugging subnet conflicts. |
+| `make open` | Open the store in your browser. `P=/admin` opens another page. |
 
 ### Magento workflows
 
@@ -192,6 +194,7 @@ Run `make help` to see the same list grouped and coloured.
 | `make reindex` | `bin/magento indexer:reindex` |
 | `make compile` | `setup:upgrade` + `setup:di:compile` |
 | `make static-deploy` | `setup:static-content:deploy -f` |
+| `make purge` | Delete what Magento rebuilds by itself: `generated/code`, `generated/metadata`, `var/cache`, `var/page_cache`, `var/view_preprocessed`, the content of `pub/static`, then flush the caches. Refuses a store in production mode. |
 | `make db-export` | Dump DB into `db_dumps/dump-YYYYMMDD-HHMM.sql.gz` |
 | `make db-cli` | MySQL/MariaDB CLI inside the db container |
 | `make redis-flush` | `FLUSHALL` |
@@ -201,11 +204,39 @@ Run `make help` to see the same list grouped and coloured.
 
 | Command | What it does |
 |---|---|
+| `make doctor` | Check that the project is ready to use. One line per check; a failed one comes with the command that repairs it. See [When something is off](#when-something-is-off-make-doctor). |
 | `make xdebug-on` | Load Xdebug: sets `XDEBUG=on` in `.env` and recreates `php-fpm` (a few seconds, nothing else is touched). |
 | `make xdebug-off` | Unload it again (`XDEBUG=off`, the default): no engine overhead at all. |
 | `make xdebug-status` | Print `Xdebug: ON` / `Xdebug: OFF` based on the running container. |
 
 The state is the `XDEBUG` key in `.env`, applied each time `php-fpm` starts, so it survives `make up`, `make rebuild` and a reboot.
+
+## When something is off: make doctor
+
+`make doctor` goes through what has to be true for the store to work and prints one line per check. A line that starts with `✗` is followed by the command that repairs it:
+
+```
+✓ configuration    .env and compose.yaml agree
+✓ containers       8 services running and healthy
+✓ debug-host       php-fpm resolves host.docker.internal
+✓ file-owner       www-data in the container carries your ids (1000:1000)
+✓ magento          mage-os community 4.2.0, developer mode
+✓ database         schema and data match the code
+✓ indexers         all valid
+✗ base-url         addresses of another place: default:secure/base_url=https://www.example.com/  (the store redirects there)
+      -> bin/magento config:set web/unsecure/base_url https://myshop.local/
+      -> bin/magento config:set web/secure/base_url https://myshop.local/
+      -> make cache-flush
+✓ search           opensearch at opensearch
+✗ hosts-file       myshop.local is not known to this machine: the browser cannot find it
+      -> make sethostip      (asks for your sudo password)
+...
+NOT READY: 2 checks failed.
+```
+
+What it looks at: `.env` against `compose.yaml` and against the running containers, container health, file ownership, whether Magento starts and its database matches the code, indexers, addresses saved in the database that belong to another place (base URLs, cookie domain: the usual trouble after importing a dump), the search host, whether the domain resolves, three pages, the certificate, Varnish (settings, and a real purge), mail (PHP `mail()` into Mailpit, and a Magento that would send through a real SMTP server), Xdebug.
+
+It changes no setting and no data. With Varnish the page cache is cleaned once, and one test mail goes through Mailpit and is deleted again. The command fails (non-zero exit code) when a check fails, so it also works in a script. It needs `curl` on your machine for the page checks.
 
 ## Database snapshots
 
@@ -283,6 +314,23 @@ deploy-dev:  ## setup:upgrade + compile + static content
 ```
 
 Everything the Makefile defines is available (`$(DC)`, `$(PHP_EXEC)`, the `.env` values), and a target with a `## description` shows up in `make help`.
+
+## Your own changes to the stack
+
+`compose.yaml` is generated and overwritten by `make rebuild-config`. For something of your own (one more service, a port, an environment variable, a mount) create `compose.override.yaml` next to it. Docker Compose merges the two on every command, `make rebuild-config` never touches it, and git ignores it:
+
+```yaml
+# compose.override.yaml
+services:
+  php-fpm:
+    environment:
+      MY_FEATURE_FLAG: "1"
+  db:
+    ports:
+      - "3307:3306"
+```
+
+`make up` applies it.
 
 ## RabbitMQ
 
@@ -431,6 +479,7 @@ To regenerate `compose.yaml` after editing `.env` by hand, run `make rebuild-con
 .
 ├── Makefile
 ├── Makefile.local               # optional: your own make targets (not in git)
+├── compose.override.yaml        # optional: your own changes to the stack (not in git)
 ├── bin/                         # magento, composer, n98: run inside php-fpm from the host
 ├── compose.yaml                 # generated by `make configure`
 ├── .env                         # generated by `make configure`
@@ -441,7 +490,8 @@ To regenerate `compose.yaml` after editing `.env` by hand, run `make rebuild-con
     │   ├── init.sh              # interactive bootstrap (Quick / Custom + PRESET=)
     │   ├── render-compose.sh    # idempotent compose renderer
     │   ├── snapshot.sh          # database snapshots (make snapshot*)
-    │   └── cert.sh              # mkcert certificate (make cert)
+    │   ├── cert.sh              # mkcert certificate (make cert)
+    │   └── doctor.sh            # the checks behind make doctor
     ├── templates/               # stack presets surfaced by `make presets`
     │   ├── magento-latest.env
     │   ├── magento-current.env
@@ -525,7 +575,7 @@ Cache and Varnish image tags are auto-selected by the configurator from this mat
 
 Always confirm against the Adobe system-requirements page for the exact patch release before going live with these picks. OpenSearch images come from the official `opensearchproject/opensearch` registry on Docker Hub (not Adobe's `magento-cloud-docker-opensearch`, which has historically been irregular about publishing tags for newer OpenSearch releases). The required Magento plugins (`analysis-icu`, `analysis-phonetic`) are baked in by a thin build layer in `dockerimages/config/opensearch/Dockerfile` on top of the official image (the official image has no env hook for plugin installation), so the first `make up` / `make rebuild` builds a local `<project>-opensearch:<version>` image.
 
-To see what OpenSearch versions are currently available on Docker Hub before extending the matrix, run `make check-images`.
+To see what OpenSearch versions are currently available on Docker Hub before extending the matrix, run `make check-images`. `make check-matrix` compares the matrix with the releases Magento and MageOS publish (a release the matrix does not know, a PHP version a release does not accept); a weekly CI job runs it.
 
 ## Contributing
 

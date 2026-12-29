@@ -15,6 +15,8 @@ The full command list is in the [README](README.md#command-reference). Run `make
 - Does `httpdocs/` have a `composer.json`? (Determines whether they can run `make install` or need to bring code in first.)
 - Are containers running? (`docker compose ps` — affects whether `make start` or `make up` is right.)
 
+`make doctor` answers all four at once and goes on to Magento itself: run it first when something does not work. It only reads (with Varnish it cleans the page cache once; one test mail goes through Mailpit and is deleted), and every `✗` line carries the command that repairs it.
+
 **Choose the least destructive command that solves the problem.** This stack has commands that wipe the database (`make kill`, `make rebuild`, `make clean-all`). Never run those without explicit user confirmation, even when they would technically fix an issue.
 
 **Prefer `make` targets over raw `docker compose` calls.** The Makefile encodes assumptions (working directory, user inside container, env vars). Calling Docker directly often skips those.
@@ -45,7 +47,7 @@ Use 1 for hand-on-keyboard work, 2 for "I know which preset I want", 3 for CI fi
 
 ### "It's not loading at https://example.local"
 
-Diagnose in this order:
+Start with `make doctor`: it covers steps 1-4 and names the repair. Its checks stop at the first one the later ones depend on, so repair from the top and run it again. By hand, or when it finds nothing, diagnose in this order:
 
 1. `make ps` — are containers up?
 2. `make myip` — does it return a valid IP?
@@ -98,6 +100,18 @@ If the settings are right and purges still do nothing: `docker compose exec -T v
 ### "I edited the VCL and nothing changed"
 
 Varnish reads `dockerimages/config/varnish/default.vcl` once, at start. `docker compose restart varnish` loads an edit (the cache is emptied). `make rebuild-config && make up` does the same: the generated `compose.yaml` carries the file's checksum as a label, so a changed VCL recreates the varnish container and an unchanged one does not.
+
+### "The site redirects to the live domain" / "I cannot log in after importing a dump"
+
+A database that came from another place keeps that place's addresses. `make doctor` lists them under `base-url` (base URLs of every scope, the cookie domain, also when `app/etc/env.php` pins them) with the commands: `bin/magento config:set web/unsecure/base_url https://<SITE_HOST>/`, the same for `web/secure/base_url`, `bin/n98 config:store:delete web/cookie/cookie_domain --all`, then `make cache-flush`. It reports two more leftovers of a dump: a search host that is not `opensearch`, and a Magento set to send mail through a real SMTP server (`mail-settings`: repair that one before anything triggers a mail).
+
+### "I want to add a service / a port / an environment variable"
+
+`compose.override.yaml` next to `compose.yaml`: Docker Compose merges it on every command, `make rebuild-config` does not touch it, git ignores it. `make up` applies it. Never put such changes into `compose.yaml` or into `render-compose.sh` for one project.
+
+### "Everything is stale" / "clear the generated files"
+
+`make purge` deletes only what Magento rebuilds by itself (`generated/code`, `generated/metadata`, `var/cache`, `var/page_cache`, `var/view_preprocessed`, the content of `pub/static` except `.htaccess`) and flushes the caches. It refuses a store in production mode, which cannot rebuild on demand: there it is `make compile && make static-deploy`. Do not run a hand-written `rm -rf` in `httpdocs/` instead.
 
 ### "I changed `.env` and now things don't work"
 
@@ -215,7 +229,10 @@ For each of these, ask explicitly: "This will [destroy X]. Are you sure?"
 
 - `make shell` / `make shell-root` — drops into the php-fpm container.
 - `make cache-flush`, `make reindex`, `make compile`, `make static-deploy` — Magento maintenance.
-- `make logs`, `make ps`, `make myip`, `make subnets` — read-only inspection.
+- `make logs`, `make magento-logs`, `make ps`, `make myip`, `make subnets`: read-only inspection.
+- `make doctor`: the readiness check (see above for the two traces it leaves).
+- `make purge`: generated files and caches of a development store, nothing of the user's.
+- `make open`: opens the store in the user's browser, so only when they ask to see it.
 - `make db-export`, `make snapshot`, `make snapshots`: *create* / list dumps (additive, never destructive).
 - `bin/magento`, `bin/composer`, `bin/n98`: host wrappers that run inside php-fpm (same effect as `make shell` + the command).
 - `make update`: pulls newer images and recreates the containers that changed; keeps the DB, but restarts services, so say so first.
@@ -232,8 +249,10 @@ The repo has its own smoke test harness for the bootstrap itself (not for the us
 
 CI (`.github/workflows/smoke.yml`) runs three jobs on every push/PR:
 1. **fast** — `make test`
-2. **shell-lint**: `shellcheck` on every script (`init.sh`, `render-compose.sh`, `snapshot.sh`, `cert.sh`, `install.sh`, `create-project.sh`, `user-sudoers`, the two entrypoints (`docker-entrypoint.sh` of php-fpm, `entrypoint.sh` of nginx), the `bin/` wrappers, `smoke.sh`, `e2e.sh`). A new script must be added to that list.
+2. **shell-lint**: `shellcheck` on every script (`init.sh`, `render-compose.sh`, `snapshot.sh`, `cert.sh`, `doctor.sh`, `install.sh`, `create-project.sh`, `sample-data.sh`, `user-sudoers`, the two entrypoints (`docker-entrypoint.sh` of php-fpm, `entrypoint.sh` of nginx), the `bin/` wrappers, `smoke.sh`, `e2e.sh`). A new script must be added to that list.
 3. **full** — `make test-full` (main only)
+
+`make check-matrix` (`tests/check-matrix.py`, python3 standard library, needs network) compares the matrix with the product packages published on `repo.mage-os.org` and `mirror.mage-os.org`: `ERROR` for a PHP version a release does not accept or a release that does not exist, `NEW` for a stable release the matrix does not know, `note` for the rest. `.github/workflows/matrix.yml` runs it every Monday; a red run means the matrix needs a look, not that something is broken for users.
 
 A fourth workflow, `.github/workflows/publish-images.yml`, builds the php-fpm `base` stage for PHP 8.1-8.5 (amd64 + arm64) with Docker's `docker/github-builder` reusable workflow and pushes it to Docker Hub: weekly, on a Dockerfile change, or manually. It is skipped until the `DOCKERHUB_USERNAME` repository variable exists. Actions are pinned by commit SHA; keep the `# vX.Y.Z` comment in step when bumping.
 
@@ -252,6 +271,7 @@ If you edit any bash script, run `shellcheck` locally before reporting the chang
 | `dockerimages/bin/init.sh` | Configurator (compatibility matrix `MAGENTO_VERSIONS` + `MAGEOS_VERSIONS` lives here; MageOS 4.x and 3.x track Magento 2.4.9, 2.x tracks 2.4.8) | Only for adding new Magento / MageOS versions. Adobe ships no new `-pN` between annual May drops, so Magento keys change rarely; MageOS adds a release every month or two. A new PHP version, Magento line or MageOS major also goes into the version badges at the top of `README.md` (they are static). |
 | `dockerimages/config/php-fpm/Dockerfile` | Two stages: `base` (host-independent, published by CI, ends with an extension self-test) and `final` (helper scripts + `www-data` remap). `BASE_IMAGE` picks the local `base` stage or a published image. | PHP extensions, Composer / n98 handling. Anything host-specific belongs in `final`, never in `base`. |
 | `dockerimages/bin/snapshot.sh` | Database snapshots: `create`, `auto` (before destructive commands), `restore`, `list`. Dumps run inside the db container, so MariaDB and MySQL share one code path. | Snapshot behaviour. Keep the rule that a failed automatic snapshot stops the destructive command. |
+| `dockerimages/bin/doctor.sh` | `make doctor`: runs on the host, reads Magento's state with one PHP script piped into php-fpm (`FACT name=value` lines, no jq). | A new check needs a repair line that is a command, and a case in the tests (`tests/smoke.sh` full mode for the stack part, `tests/e2e.sh` for a working store). A check that can fail on a healthy project must be a note (`·`), not a failure. |
 | `dockerimages/bin/cert.sh` + `dockerimages/config/nginx/certs/` | mkcert certificate for the local domain (`make cert`, and quietly on `make up` where mkcert is set up). The web container's `entrypoint.sh` picks `server.crt` when it covers `SITE_HOST`, else creates `selfsigned.crt` in the same folder. | Certificate handling. The folder's content is git-ignored. |
 | `bin/magento`, `bin/composer`, `bin/n98`, `bin/_container` | Host wrappers that exec into php-fpm as `www-data`, mapping the current folder under `httpdocs/`. | When adding a wrapper. |
 | `Makefile.local` | The user's own targets, included when present, git-ignored. | Project-specific or personal targets belong here, not in the Makefile. |

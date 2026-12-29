@@ -33,6 +33,7 @@ jobs:
                      dockerimages/bin/render-compose.sh \
                      dockerimages/bin/snapshot.sh \
                      dockerimages/bin/cert.sh \
+                     dockerimages/bin/doctor.sh \
                      dockerimages/config/php-fpm/bin/create-project.sh \
                      dockerimages/config/php-fpm/bin/sample-data.sh \
                      bin/_container bin/magento bin/composer bin/n98 \

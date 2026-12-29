@@ -8,8 +8,8 @@
 #
 # What runs: configure, up, create-project, install, then checks on the
 # storefront, the admin login, REST, GraphQL, search, cache, sessions, mail,
-# Varnish and RabbitMQ (when the stack has them), the bin/ wrappers and the
-# database snapshots. Needs Docker and network access and takes 10-20
+# Varnish and RabbitMQ (when the stack has them), make doctor, the bin/
+# wrappers and the database snapshots. Needs Docker and network access and takes 10-20
 # minutes, most of it Composer.
 #
 # NEW=1 (E2E_NEW=1 without make) takes the four steps in one `make new`.
@@ -353,6 +353,23 @@ if [[ "$USE_VARNISH" == "yes" ]]; then
     else
         fail "Varnish still serves the old page after the flush ($h)"
     fi
+fi
+
+# make doctor on a store that works: everything passes, except that this
+# throwaway domain is not in /etc/hosts (writing it needs sudo).
+step "make doctor"
+doctor_out="$(mk doctor 2>>"$LOG")"
+printf '%s\n' "$doctor_out" >>"$LOG"
+other="$(grep '^✗' <<<"$doctor_out" | grep -v '^✗ hosts-file' | cut -c1-200)"
+if [[ -z "$other" ]] && grep -q '^✓ pages' <<<"$doctor_out" && grep -q '^✓ mail' <<<"$doctor_out" \
+   && grep -q '^✓ database' <<<"$doctor_out" && grep -q '^✓ base-url' <<<"$doctor_out"; then
+    pass "make doctor finds nothing to repair ($(grep -c '^✓' <<<"$doctor_out") checks pass; the hosts entry is not written here)"
+else
+    fail "make doctor reports: ${other:-a missing check}"
+    grep -A3 '^✗' <<<"$doctor_out" | sed 's/^/    /' | head -n 16
+fi
+if [[ "$USE_VARNISH" == "yes" ]]; then
+    if grep -q '^✓ varnish-purge' <<<"$doctor_out"; then pass "make doctor sees a cached page and its purge"; else fail "make doctor: no '✓ varnish-purge' line"; fi
 fi
 
 if [[ "${USE_RABBITMQ:-no}" == "yes" ]]; then

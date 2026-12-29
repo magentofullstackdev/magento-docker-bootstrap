@@ -341,6 +341,20 @@ if [[ "${1:-}" == "--list-presets" ]]; then
     exit 0
 fi
 
+# `make check-matrix` compares these with what upstream publishes: one
+# line per release, "<flavour> <release> <php versions>".
+if [[ "${1:-}" == "--dump-matrix" ]]; then
+    for release in "${!MAGENTO_VERSIONS[@]}"; do
+        spec="${MAGENTO_VERSIONS[$release]#php=}"
+        printf 'magento %s %s\n' "$release" "${spec%%|*}"
+    done
+    for release in "${!MAGEOS_VERSIONS[@]}"; do
+        spec="${MAGEOS_VERSIONS[$release]#php=}"
+        printf 'mageos %s %s\n' "$release" "${spec%%|*}"
+    done
+    exit 0
+fi
+
 # =====================================================================
 # Banner
 # =====================================================================

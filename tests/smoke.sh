@@ -203,6 +203,12 @@ print('services:', sorted(d['services'].keys()), 'ids:', env['HOST_UID'] + ':' +
     if ! docker compose up -d --build --wait --wait-timeout 300 > /tmp/smoke-up.log 2>&1; then
         fail "$fixture_name (docker compose up failed)"
         tail -30 /tmp/smoke-up.log | sed 's/^/    /'
+        # A host port that is taken: say by whom.
+        if grep -q 'address already in use\|port is already allocated' /tmp/smoke-up.log; then
+            info "listeners on this machine:"
+            { ss -ltnp 2>/dev/null || netstat -ltnp 2>/dev/null || true; } | sed 's/^/    /' | head -n 40
+            docker ps --format '    {{.Names}}  {{.Ports}}' | head -n 20
+        fi
         docker compose down -v --remove-orphans > /dev/null 2>&1 || true
         return
     fi
@@ -266,7 +272,22 @@ print('services:', sorted(d['services'].keys()), 'ids:', env['HOST_UID'] + ':' +
         tail -5 /tmp/smoke-xdebug.log | sed 's/^/    /'
     fi
 
-    # 11. tear down
+    # 11. make doctor on a stack without a store: the checks on the
+    # configuration and the containers pass, then it stops at the missing
+    # project and says what to run.
+    doctor_out="$(make --no-print-directory doctor 2>&1)" && doctor_rc=0 || doctor_rc=$?
+    if [[ "$doctor_rc" -ne 0 ]] \
+       && grep -q '^✓ configuration' <<<"$doctor_out" && grep -q '^✓ containers' <<<"$doctor_out" \
+       && grep -q '^✓ debug-host' <<<"$doctor_out" \
+       && grep -q '^✗ magento .*no project in httpdocs/' <<<"$doctor_out" \
+       && [[ "$(grep -c '^✗' <<<"$doctor_out")" -eq 1 ]]; then
+        pass "make doctor: configuration and containers pass, then it names the missing project"
+    else
+        fail "$fixture_name (make doctor, exit code $doctor_rc)"
+        head -n 20 <<<"$doctor_out" | sed 's/^/    /'
+    fi
+
+    # 12. tear down
     info "tearing stack down"
     docker compose down -v --remove-orphans > /dev/null 2>&1 || true
     pass "$fixture_name (full mode completed)"
@@ -428,6 +449,17 @@ if make --no-print-directory configure FILE="$FIXTURES_DIR/mageos.env" > /tmp/sm
 else
     fail "reconfigure (configure failed)"
     sed 's/^/    /' /tmp/smoke-configure.log
+fi
+
+# ---- make doctor in a checkout that is not configured ---------------------
+hdr "make doctor: no configuration"
+rm -f "$REPO_ROOT/.env" "$REPO_ROOT/compose.yaml"
+doctor_out="$(make --no-print-directory doctor 2>&1)" && doctor_rc=0 || doctor_rc=$?
+if [[ "$doctor_rc" -ne 0 ]] && grep -q '^✗ configuration' <<<"$doctor_out" && grep -q 'make configure' <<<"$doctor_out"; then
+    pass "make doctor names the first step (make configure) and fails"
+else
+    fail "make doctor without a configuration (exit code $doctor_rc)"
+    head -n 8 <<<"$doctor_out" | sed 's/^/    /'
 fi
 
 # ---- make new: order of the steps, and what it refuses --------------------

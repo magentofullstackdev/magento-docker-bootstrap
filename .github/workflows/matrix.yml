@@ -1,0 +1,24 @@
+name: matrix-check
+
+# Compares the compatibility matrix in dockerimages/bin/init.sh with the
+# releases Magento and MageOS publish. The job fails when a release is
+# missing from the matrix or the matrix offers a PHP version a release does
+# not accept, so a red run means: the matrix needs a look.
+on:
+  schedule:
+    - cron: "17 5 * * 1" # Mondays, 05:17 UTC
+  # Allow manual runs from the Actions tab
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    name: Matrix against upstream releases
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Compare the matrix with the published releases
+        run: make check-matrix
