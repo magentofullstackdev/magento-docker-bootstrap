@@ -34,6 +34,7 @@ jobs:
                      dockerimages/bin/snapshot.sh \
                      dockerimages/bin/cert.sh \
                      dockerimages/config/php-fpm/bin/create-project.sh \
+                     dockerimages/config/php-fpm/bin/sample-data.sh \
                      bin/_container bin/magento bin/composer bin/n98 \
                      tests/e2e.sh \
                      dockerimages/config/php-fpm/bin/install.sh \

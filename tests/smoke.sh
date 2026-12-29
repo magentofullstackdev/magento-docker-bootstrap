@@ -430,6 +430,65 @@ else
     sed 's/^/    /' /tmp/smoke-configure.log
 fi
 
+# ---- make new: order of the steps, and what it refuses --------------------
+# `make new` is a sequence of other targets. Docker Compose is replaced by a
+# recorder here (DC=...), so the order is checked in seconds without
+# starting anything; the real run is `make test-e2e NEW=1`.
+hdr "make new: steps in order, refusals"
+rm -f "$REPO_ROOT/.env" "$REPO_ROOT/compose.yaml"
+if [[ -n "$(find httpdocs -mindepth 1 -maxdepth 1 ! -name .gitkeep -print -quit 2>/dev/null)" ]]; then
+    info "httpdocs/ is not empty - make new checks skipped"
+elif ! command -v docker >/dev/null 2>&1; then
+    info "docker not found (make up creates the Composer cache volume) - make new checks skipped"
+else
+    DC_REC=/tmp/smoke-dc-recorder.sh
+    DC_CALLS=/tmp/smoke-dc-calls.log
+    printf '#!/usr/bin/env bash\necho "$*" >> %s\n' "$DC_CALLS" > "$DC_REC"
+    chmod +x "$DC_REC"
+    : > "$DC_CALLS"
+    if make --no-print-directory new PRESET=mageos-latest PROJECT_NAME=smoketest DOMAIN=smoketest.local \
+            USE_NODE=no SAMPLE_DATA=yes DC="$DC_REC" > /tmp/smoke-new.log 2>&1; then
+        order="$(awk '$1 == "up" { print "up" }
+                      /create-project\.sh$/ { print "create-project" }
+                      /install\.sh$/ { print "install" }
+                      /sample-data\.sh$/ && !/ test -x / { print "sample-data" }' "$DC_CALLS" | paste -sd' ' -)"
+        if [[ "$order" == "up create-project install sample-data" ]] \
+           && grep -q '^FLAVOUR=mageos$' .env && grep -q '^SITE_HOST=smoketest.local$' .env \
+           && grep -q 'https://smoketest.local/' /tmp/smoke-new.log \
+           && grep -q 'make sethostip' /tmp/smoke-new.log; then
+            pass "make new: configure, then $order, then the make sethostip hint"
+        else
+            fail "make new (steps: '$order', expected 'up create-project install sample-data' and the closing hint)"
+            tail -n 12 /tmp/smoke-new.log | sed 's/^/    /'
+        fi
+    else
+        fail "make new (stopped)"
+        tail -n 12 /tmp/smoke-new.log | sed 's/^/    /'
+    fi
+
+    # Over an existing configuration a preset is refused, not ignored.
+    : > "$DC_CALLS"
+    if ! make --no-print-directory new PRESET=magento-latest DC="$DC_REC" > /tmp/smoke-new.log 2>&1 \
+       && grep -q 'already configured' /tmp/smoke-new.log && [[ ! -s "$DC_CALLS" ]] \
+       && grep -q '^FLAVOUR=mageos$' .env; then
+        pass "make new PRESET=... refuses a checkout that is already configured"
+    else
+        fail "make new PRESET=... over an existing .env was not refused"
+        tail -n 6 /tmp/smoke-new.log | sed 's/^/    /'
+    fi
+
+    # Nothing is started over an httpdocs/ that holds something.
+    touch httpdocs/smoke-leftover.txt
+    if ! make --no-print-directory new DC="$DC_REC" > /tmp/smoke-new.log 2>&1 \
+       && grep -q 'httpdocs/ is not empty' /tmp/smoke-new.log && [[ ! -s "$DC_CALLS" ]]; then
+        pass "make new refuses an httpdocs/ that is not empty"
+    else
+        fail "make new did not refuse an httpdocs/ that is not empty"
+        tail -n 6 /tmp/smoke-new.log | sed 's/^/    /'
+    fi
+    rm -f httpdocs/smoke-leftover.txt "$DC_REC" "$DC_CALLS"
+fi
+
 # ---- final cleanup -------------------------------------------------------
 rm -f "$REPO_ROOT/.env" "$REPO_ROOT/compose.yaml"
 

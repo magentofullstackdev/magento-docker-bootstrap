@@ -216,7 +216,7 @@ ARG USER_GID=1000
 # fail the build. Only image-internal paths are chowned here; bind mounts
 # are never touched, they already belong to the host user by construction.
 RUN set -eux; \
-    chmod +x /usr/local/bin/install.sh /usr/local/bin/create-project.sh /usr/local/bin/user-sudoers; \
+    chmod +x /usr/local/bin/install.sh /usr/local/bin/create-project.sh /usr/local/bin/sample-data.sh /usr/local/bin/user-sudoers; \
     /usr/local/bin/user-sudoers; \
     groupmod -o -g "${USER_GID}" www-data; \
     usermod -o -u "${USER_UID}" -g "${USER_GID}" www-data; \

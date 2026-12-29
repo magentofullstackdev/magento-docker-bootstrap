@@ -62,9 +62,20 @@ The stack is designed so the things you do ten times a day take one keystroke an
 
 ## The 5-minute setup
 
+A new store, in one command:
+
 ```bash
 git clone https://github.com/magentofullstackdev/magento-docker-bootstrap.git myproject
 cd myproject
+make new            # configure, build and start, download the release, install it
+make sethostip      # write the container IP into /etc/hosts (sudo)
+```
+
+`make new` asks what `make configure` asks and then runs on its own. With a preset it asks nothing: `make new PRESET=mageos-latest PROJECT_NAME=myshop`. Add `SAMPLE_DATA=yes` for the sample catalog, and `REPO=https://mirror.mage-os.org/` for Magento Open Source without Marketplace keys. It only starts in a checkout whose `httpdocs/` is empty.
+
+The same in single steps, which is also where you start when you bring your own code:
+
+```bash
 make configure      # pick Quick (preset) or Custom (8 questions)
 make init           # build with --no-cache and start (first run)
 make sethostip      # write the container IP into /etc/hosts (sudo)
@@ -93,7 +104,7 @@ Once the stack is configured, you have three ways to get a Magento codebase into
 
 | Goal | Command | Prerequisite |
 |---|---|---|
-| Fresh Magento / MageOS install | `make create-project`, then `make install` | `httpdocs/` is empty |
+| Fresh Magento / MageOS install | `make create-project`, then `make install` (`make new` does both, and the steps before them) | `httpdocs/` is empty |
 | Existing project, no DB | `make composer-install` | code already in `httpdocs/`, no DB needed |
 | Existing project + DB dump | `make import-db [FILE=path]` | a `.sql.gz` dump in `db_dumps/` |
 
@@ -109,6 +120,7 @@ Run `make help` to see the same list grouped and coloured.
 
 | Command | What it does |
 |---|---|
+| `make new` | A new store in one go: `configure` (unless `.env` exists), `up`, `create-project`, `install`. Options: `PRESET=`, `PROJECT_NAME=`, `DOMAIN=`, `REPO=`, `SAMPLE_DATA=yes`. Refuses an `httpdocs/` that is not empty. |
 | `make configure` | Interactive bootstrap — opens with a Quick / Custom menu, then writes `.env` and renders `compose.yaml`. |
 | `make configure PRESET=<name>` | Skip the menu — load a shipped preset and ask only project name + Node. Optionally also `PROJECT_NAME=…`, `DOMAIN=…`, `USE_NODE=yes\|no` to make it fully non-interactive. |
 | `make configure FILE=path/to/answers.env` | Fully non-interactive — reads every answer from a file. CI/scripted setups. See [tests/fixtures/](tests/fixtures/) for examples. |
@@ -160,6 +172,7 @@ Run `make help` to see the same list grouped and coloured.
 |---|---|
 | `make create-project` | Download a new Magento / MageOS project into `httpdocs/`: repository, package and version come from `.env`. Options: `REPO=`, `PACKAGE=`, `VERSION=`. |
 | `make install` | Fresh `bin/magento setup:install` using `.env` values. Idempotent — uses a flag file. |
+| `make sample-data` | Add Magento's sample catalog (about 2,000 products, categories, CMS pages) to an installed development store. Takes 5-10 minutes. |
 | `make import-db` | Import `db_dumps/latest_dbdump.sql.gz`, run `setup:upgrade`, flush caches. |
 | `make composer-install` | `composer install` inside php-fpm. |
 
@@ -439,7 +452,7 @@ To regenerate `compose.yaml` after editing `.env` by hand, run `make rebuild-con
         ├── nginx/               # nginx + 2 vhost templates (direct / varnish), certs/ for HTTPS
         ├── nodejs/              # Node 22 image
         ├── php-fpm/             # parametrized PHP-FPM image (PHP_VERSION ARG)
-        │   ├── bin/             # install.sh, create-project.sh, user-sudoers
+        │   ├── bin/             # install.sh, create-project.sh, sample-data.sh, user-sudoers
         │   ├── config/          # php-fpm.ini, php-fpm.conf, xdebug.ini
         │   └── users/           # .bashrc, .bash_history (mounted live)
         └── varnish/             # default.vcl

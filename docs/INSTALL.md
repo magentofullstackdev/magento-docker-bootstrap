@@ -9,7 +9,7 @@ You have three paths, all driven from the Makefile:
 
 | Goal | Command | Prerequisite |
 |---|---|---|
-| Fresh Magento / MageOS install | `make create-project`, then `make install` | `httpdocs/` is empty |
+| Fresh Magento / MageOS install | `make new`, or step by step: `make create-project`, then `make install` | `httpdocs/` is empty |
 | Existing project, no DB | `make composer-install` | code already in `httpdocs/`, no DB needed |
 | Existing project + DB dump | `make import-db` | `db_dumps/latest_dbdump.sql.gz` present |
 
@@ -20,7 +20,14 @@ The three scenarios below show, step by step, how to get to that state.
 
 ### Scenario A — fresh Magento Open Source / Adobe Commerce install
 
-You have nothing yet and want to start from scratch.
+You have nothing yet and want to start from scratch. In one command:
+
+```bash
+make new             # answer the questions, then it builds, downloads and installs
+make sethostip
+```
+
+`make new PRESET=magento-latest PROJECT_NAME=myshop` asks nothing (`make presets` lists the presets). `SAMPLE_DATA=yes` adds the [sample catalog](#sample-data), and `REPO=`, `PACKAGE=`, `VERSION=` are handed on to the download as described below. It refuses to start when `httpdocs/` holds anything or, with `PRESET=`, when the checkout is already configured. When a step stops, its message says how to go on; the rest of this section is those steps one by one:
 
 ```bash
 make configure       # answer the questions, pick the Magento version
@@ -67,7 +74,7 @@ then continue with step 2 of the advisories section. For more on the `composer c
 
 ### Scenario B — fresh MageOS install
 
-Same as Scenario A but using the open MageOS distribution, which doesn't require Adobe Marketplace credentials.
+Same as Scenario A but using the open MageOS distribution, which doesn't require Adobe Marketplace credentials. In one command: `make new PRESET=mageos-latest PROJECT_NAME=myshop`, then `make sethostip`. Step by step:
 
 ```bash
 make configure       # at the "platform" question, choose MageOS
@@ -152,6 +159,18 @@ make sethostip
 You're up.
 
 ---
+
+## Sample data
+
+`make sample-data` adds Magento's sample catalog to an installed store: about 2,000 products with images, categories, CMS pages and blocks. `make new SAMPLE_DATA=yes` does the same at the end of a new install. It takes 5-10 minutes and can be run again without harm.
+
+What it does beyond `bin/magento sampledata:deploy` and `setup:upgrade`:
+
+- The media package puts the files of the six downloadable products one folder too deep, and the installer then skips those products. The files are moved to `pub/media/downloadable/files` first.
+- The media gallery is synchronised, so the images of the sample CMS pages are found.
+- With code from `repo.magento.com`, Magento runs this download with `var/composer_home` as Composer's home and does not see keys stored in the container's own Composer home. They are lent to that folder for the download and removed again afterwards. Keys in the project's own `auth.json` are used as they are. Code from the Mage-OS repository or mirror needs no keys.
+
+It is meant for development stores and stops on one in production mode (`setup:upgrade` would leave it without compiled code).
 
 ## Composer refuses to install: security advisories
 

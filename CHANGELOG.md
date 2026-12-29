@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- **`make new`: from an empty checkout to a store that answers, in one command.** It runs `configure` (unless a `.env` is there), `up`, `create-project` and `install`, and ends with the one step that needs your password, `make sethostip`. `make new PRESET=mageos-latest PROJECT_NAME=myshop` asks nothing; `REPO=`, `PACKAGE=` and `VERSION=` are handed on to the download. It refuses to start when `httpdocs/` holds anything, and refuses a `PRESET=` over an existing configuration instead of ignoring it. On the test machine a Mage-OS 4.2.0 store with sample data was ready in about 3 minutes with a warm Composer cache.
+- **`make sample-data`, and `SAMPLE_DATA=yes` on `make new`.** Adds Magento's sample catalog (2,046 products, categories, CMS pages) to an installed development store. Beyond `sampledata:deploy` and `setup:upgrade` it moves the files of the downloadable products to where the installer looks for them (the media package puts them one folder too deep and those six products are otherwise skipped), synchronises the media gallery, and, with code from `repo.magento.com`, lends the Marketplace keys of the container's Composer home to the download and removes them again.
+- `make test-e2e NEW=1` runs the end-to-end test through `make new`, and `SAMPLE_DATA=yes` adds the sample catalog and checks it.
+
 ### Changed
 
 - **Xdebug is off by default.** Loaded, it slows every request down whether a debug session runs or not: on a Mage-OS 4.2.0 test store in developer mode a page took 125 ms with Xdebug loaded and 73 ms without. The state is now a key in `.env` (`XDEBUG=off|on`) that the php-fpm entrypoint applies at each start, so it survives `make up` and `make rebuild` (it used to fall back to "on" whenever the container was recreated). `make xdebug-on` / `make xdebug-off` set the key and recreate php-fpm only; the `make up` banner shows the state. A `.env` without the key means `off`, so existing projects get faster too.

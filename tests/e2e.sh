@@ -4,7 +4,7 @@
 # that answers, on a throwaway copy of this checkout.
 #
 #   tests/e2e.sh [preset|answers-file] [repository-url] [keep]
-#   make test-e2e [PRESET=mageos-latest] [REPO=https://mirror.mage-os.org/] [KEEP=1]
+#   make test-e2e [PRESET=mageos-latest] [REPO=https://mirror.mage-os.org/] [KEEP=1] [NEW=1] [SAMPLE_DATA=yes]
 #
 # What runs: configure, up, create-project, install, then checks on the
 # storefront, the admin login, REST, GraphQL, search, cache, sessions, mail,
@@ -12,8 +12,15 @@
 # database snapshots. Needs Docker and network access and takes 10-20
 # minutes, most of it Composer.
 #
+# NEW=1 (E2E_NEW=1 without make) takes the four steps in one `make new`.
+# SAMPLE_DATA=yes (E2E_SAMPLE_DATA=yes) adds the sample catalog, with
+# `make sample-data` or through `make new`, and checks it: 5-10 minutes more.
+#
 # The copy lives in a temporary folder and is its own Compose project
 # (bootstrap-e2e), so your .env, httpdocs/ and database are never touched.
+# A store is about 130,000 files: where /tmp is a memory-backed file
+# system with few inodes, point TMPDIR at a folder on disk
+# (TMPDIR=~/.cache/bootstrap-e2e make test-e2e).
 # On Linux it publishes nothing on the host and runs next to a project that
 # is up. On macOS / Windows it publishes the usual ports: stop other
 # projects first.
@@ -36,6 +43,10 @@ CONFIG="${1:-mageos-latest}"
 REPOSITORY="${2:-}"
 KEEP="${3:-}"
 PROJECT="${E2E_PROJECT:-bootstrap-e2e}"
+NEW="${E2E_NEW:-}"
+SAMPLE="${E2E_SAMPLE_DATA:-}"
+[[ "$NEW" =~ ^(no|0|false)$ ]] && NEW=""
+[[ "$SAMPLE" =~ ^(no|0|false)$ ]] && SAMPLE=""
 HOST="${PROJECT}.local"
 
 PASSED=0
@@ -95,88 +106,134 @@ tar -C "$REPO_ROOT" \
 mkdir -p "$W/httpdocs" "$W/db_dumps" "$W/dockerimages/config/nginx/certs"
 touch "$W/httpdocs/.gitkeep"
 
-# ------------------------------------------------------------ configure
-step "make configure ($CONFIG)"
-if [[ -f "$CONFIG" ]]; then
-    # An answers file: only the project name and domain are replaced.
-    sed -e "s/^PROJECT_NAME=.*/PROJECT_NAME=${PROJECT}/" -e "s/^SITE_HOST=.*/SITE_HOST=${HOST}/" "$CONFIG" > "$W/e2e-answers.env"
-    mk configure FILE="$W/e2e-answers.env" >"$LOG" 2>&1 || abort "configure"
-else
-    mk configure PRESET="$CONFIG" PROJECT_NAME="$PROJECT" DOMAIN="$HOST" USE_NODE=no >"$LOG" 2>&1 || abort "configure"
-fi
-pass "configure"
-# An admin of our own, so the login check below proves that make install
-# takes it from .env (it once created admin / admin123 whatever .env said).
-sed -i.bak -e 's/^ADMIN_USER=.*/ADMIN_USER=e2eadmin/' -e 's/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=E2ePass2026x/' "$W/.env" && rm -f "$W/.env.bak"
-set -a
-# shellcheck disable=SC1091
-. "$W/.env"
-set +a
-info "$FLAVOUR $MAGENTO_VERSION / PHP $PHP_VERSION / $DB_ENGINE $DB_VERSION / OpenSearch $OPENSEARCH_VERSION / $CACHE_ENGINE / varnish=$USE_VARNISH rabbitmq=${USE_RABBITMQ:-no} ports=${PUBLISH_PORTS:-yes}"
-
-if [[ "${PUBLISH_PORTS:-yes}" == "no" ]]; then
-    WEB_ADDR="10.10.${DOCKER_SUBNET_BASE}.4"
-    MAIL_URL="http://10.10.${DOCKER_SUBNET_BASE}.8:8025"
-else
-    WEB_ADDR="127.0.0.1"
-    MAIL_URL="http://localhost:8025"
-fi
-CURL=(curl -sk --max-time 180 --resolve "${HOST}:443:${WEB_ADDR}")
+# The checks that follow `make up` and `make create-project`. As functions,
+# because `make new` runs both steps in one go.
+checks_after_up() {
+    info "php:      $(php_x 'php -v | head -n1')"
+    info "composer: $(php_x 'composer --version 2>/dev/null | head -n1')"
+    info "www-data: $(dc exec -T php-fpm id www-data)  (host $(id -u):$(id -g))"
+    plugins="$(dc exec -T php-fpm curl -fsS http://opensearch:9200/_cat/plugins | awk '{print $2}' | sort | tr '\n' ' ')"
+    if [[ "$plugins" == *analysis-icu* && "$plugins" == *analysis-phonetic* ]]; then
+        pass "OpenSearch has the analysis-icu and analysis-phonetic plugins"
+    else
+        fail "OpenSearch plugins missing: $plugins"
+    fi
+    # Xdebug looks for the IDE under this name on every PHP run.
+    hdi="$(dc exec -T php-fpm getent hosts host.docker.internal 2>>"$LOG" | awk '{print $1; exit}')"
+    if [[ -n "$hdi" ]]; then pass "php-fpm resolves host.docker.internal ($hdi)"; else fail "php-fpm cannot resolve host.docker.internal"; fi
+    xd="$(dc exec -T php-fpm php -r 'echo extension_loaded("xdebug") ? "on" : "off";' 2>>"$LOG")"
+    if [[ "$xd" == off ]]; then pass "Xdebug is off after make up"; else fail "Xdebug is '$xd' after make up (expected off)"; fi
+}
+checks_after_create() {
+    info "advisory exemptions: $(php_x 'composer config policy.advisories.ignore 2>/dev/null' | tr -d '\n' | cut -c1-300)"
+    if php_x 'composer update --dry-run --no-interaction --no-progress >/tmp/update-dry.log 2>&1'; then
+        pass "composer update resolves with advisory blocking on"
+    else
+        fail "composer update is blocked: $(php_x 'tail -n3 /tmp/update-dry.log' | tr '\n' ' ' | cut -c1-200)"
+    fi
+    owner="$(stat -c '%u:%g' "$W/httpdocs/composer.json" 2>/dev/null || stat -f '%u:%g' "$W/httpdocs/composer.json")"
+    if [[ "$owner" == "$(id -u):$(id -g)" ]]; then
+        pass "files in httpdocs/ belong to the host user ($owner)"
+    else
+        fail "httpdocs/composer.json is owned by $owner, not $(id -u):$(id -g)"
+    fi
+}
+# Reads the .env of the copy and sets how the checks reach the stack.
+load_env() {
+    set -a
+    # shellcheck disable=SC1091
+    . "$W/.env"
+    set +a
+    info "$FLAVOUR $MAGENTO_VERSION / PHP $PHP_VERSION / $DB_ENGINE $DB_VERSION / OpenSearch $OPENSEARCH_VERSION / $CACHE_ENGINE / varnish=$USE_VARNISH rabbitmq=${USE_RABBITMQ:-no} ports=${PUBLISH_PORTS:-yes}"
+    if [[ "${PUBLISH_PORTS:-yes}" == "no" ]]; then
+        WEB_ADDR="10.10.${DOCKER_SUBNET_BASE}.4"
+        MAIL_URL="http://10.10.${DOCKER_SUBNET_BASE}.8:8025"
+    else
+        WEB_ADDR="127.0.0.1"
+        MAIL_URL="http://localhost:8025"
+    fi
+    CURL=(curl -sk --max-time 180 --resolve "${HOST}:443:${WEB_ADDR}")
+}
 code()  { "${CURL[@]}" -o /dev/null -w '%{http_code}' "$@"; }
 mails() { curl -s --max-time 10 "${MAIL_URL}/api/v1/messages" | grep -oE '"total":[0-9]+' | head -n1 | cut -d: -f2; }
 
-# ------------------------------------------------------------------- up
-step "make up"
-t0=$(date +%s)
-mk up >>"$LOG" 2>&1 || { dc ps; abort "make up"; }
-pass "make up: every service healthy after $(( $(date +%s) - t0 ))s"
-info "php:      $(php_x 'php -v | head -n1')"
-info "composer: $(php_x 'composer --version 2>/dev/null | head -n1')"
-info "www-data: $(dc exec -T php-fpm id www-data)  (host $(id -u):$(id -g))"
-plugins="$(dc exec -T php-fpm curl -fsS http://opensearch:9200/_cat/plugins | awk '{print $2}' | sort | tr '\n' ' ')"
-if [[ "$plugins" == *analysis-icu* && "$plugins" == *analysis-phonetic* ]]; then
-    pass "OpenSearch has the analysis-icu and analysis-phonetic plugins"
+if [[ -n "$NEW" ]]; then
+    # ---------------------------------------------------------- make new
+    # The whole way in one command, from a checkout without a .env.
+    step "make new ($CONFIG${SAMPLE:+, with sample data})"
+    new_args=(USE_NODE=no)
+    if [[ -f "$CONFIG" ]]; then
+        sed -e "s/^PROJECT_NAME=.*/PROJECT_NAME=${PROJECT}/" -e "s/^SITE_HOST=.*/SITE_HOST=${HOST}/" "$CONFIG" > "$W/e2e-answers.env"
+        new_args+=(FILE="$W/e2e-answers.env")
+    else
+        new_args+=(PRESET="$CONFIG" PROJECT_NAME="$PROJECT" DOMAIN="$HOST")
+    fi
+    [[ -n "$REPOSITORY" ]] && new_args+=(REPO="$REPOSITORY")
+    [[ -n "$SAMPLE" ]] && new_args+=(SAMPLE_DATA=yes)
+    t0=$(date +%s)
+    mk new "${new_args[@]}" >"$LOG" 2>&1 || abort "make new"
+    pass "make new: $(php_x 'bin/magento --version 2>/dev/null | head -n1') installed in $(( $(date +%s) - t0 ))s"
+    load_env
+    if grep -q 'make sethostip' <<<"$(tail -n 8 "$LOG")"; then
+        pass "make new ends by naming the one step left (make sethostip)"
+    else
+        fail "make new does not end with the make sethostip hint"
+    fi
+    checks_after_up
+    checks_after_create
 else
-    fail "OpenSearch plugins missing: $plugins"
-fi
-if "${CURL[@]}" -o /dev/null "https://${HOST}/" 2>>"$LOG"; then
-    pass "nginx answers on https://${HOST}/ (${WEB_ADDR})"
-else
-    fail "nginx does not answer on ${WEB_ADDR}:443"
-fi
-# Xdebug looks for the IDE under this name on every PHP run.
-hdi="$(dc exec -T php-fpm getent hosts host.docker.internal 2>>"$LOG" | awk '{print $1; exit}')"
-if [[ -n "$hdi" ]]; then pass "php-fpm resolves host.docker.internal ($hdi)"; else fail "php-fpm cannot resolve host.docker.internal"; fi
-xd="$(dc exec -T php-fpm php -r 'echo extension_loaded("xdebug") ? "on" : "off";' 2>>"$LOG")"
-if [[ "$xd" == off ]]; then pass "Xdebug is off after make up"; else fail "Xdebug is '$xd' after make up (expected off)"; fi
+    # -------------------------------------------------------- configure
+    step "make configure ($CONFIG)"
+    if [[ -f "$CONFIG" ]]; then
+        # An answers file: only the project name and domain are replaced.
+        sed -e "s/^PROJECT_NAME=.*/PROJECT_NAME=${PROJECT}/" -e "s/^SITE_HOST=.*/SITE_HOST=${HOST}/" "$CONFIG" > "$W/e2e-answers.env"
+        mk configure FILE="$W/e2e-answers.env" >"$LOG" 2>&1 || abort "configure"
+    else
+        mk configure PRESET="$CONFIG" PROJECT_NAME="$PROJECT" DOMAIN="$HOST" USE_NODE=no >"$LOG" 2>&1 || abort "configure"
+    fi
+    pass "configure"
+    # An admin of our own, so the login check below proves that make install
+    # takes it from .env (it once created admin / admin123 whatever .env said).
+    sed -i.bak -e 's/^ADMIN_USER=.*/ADMIN_USER=e2eadmin/' -e 's/^ADMIN_PASSWORD=.*/ADMIN_PASSWORD=E2ePass2026x/' "$W/.env" && rm -f "$W/.env.bak"
+    load_env
 
-# -------------------------------------------------------- create-project
-step "make create-project"
-t0=$(date +%s)
-if [[ -n "$REPOSITORY" ]]; then
-    mk create-project REPO="$REPOSITORY" >>"$LOG" 2>&1 || abort "create-project"
-else
-    mk create-project >>"$LOG" 2>&1 || abort "create-project"
-fi
-pass "create-project: $(php_x 'bin/magento --version 2>/dev/null | head -n1') ($(( $(date +%s) - t0 ))s)"
-info "advisory exemptions: $(php_x 'composer config policy.advisories.ignore 2>/dev/null' | tr -d '\n' | cut -c1-300)"
-if php_x 'composer update --dry-run --no-interaction --no-progress >/tmp/update-dry.log 2>&1'; then
-    pass "composer update resolves with advisory blocking on"
-else
-    fail "composer update is blocked: $(php_x 'tail -n3 /tmp/update-dry.log' | tr '\n' ' ' | cut -c1-200)"
-fi
-owner="$(stat -c '%u:%g' "$W/httpdocs/composer.json" 2>/dev/null || stat -f '%u:%g' "$W/httpdocs/composer.json")"
-if [[ "$owner" == "$(id -u):$(id -g)" ]]; then
-    pass "files in httpdocs/ belong to the host user ($owner)"
-else
-    fail "httpdocs/composer.json is owned by $owner, not $(id -u):$(id -g)"
-fi
+    # --------------------------------------------------------------- up
+    step "make up"
+    t0=$(date +%s)
+    mk up >>"$LOG" 2>&1 || { dc ps; abort "make up"; }
+    pass "make up: every service healthy after $(( $(date +%s) - t0 ))s"
+    checks_after_up
+    # A request before any code is there: Varnish must not keep nginx's 404.
+    if "${CURL[@]}" -o /dev/null "https://${HOST}/" 2>>"$LOG"; then
+        pass "nginx answers on https://${HOST}/ (${WEB_ADDR})"
+    else
+        fail "nginx does not answer on ${WEB_ADDR}:443"
+    fi
 
-# ---------------------------------------------------------------- install
-step "make install"
-t0=$(date +%s)
-mk install >>"$LOG" 2>&1 || abort "make install"
-pass "make install ($(( $(date +%s) - t0 ))s)"
+    # --------------------------------------------------- create-project
+    step "make create-project"
+    t0=$(date +%s)
+    if [[ -n "$REPOSITORY" ]]; then
+        mk create-project REPO="$REPOSITORY" >>"$LOG" 2>&1 || abort "create-project"
+    else
+        mk create-project >>"$LOG" 2>&1 || abort "create-project"
+    fi
+    pass "create-project: $(php_x 'bin/magento --version 2>/dev/null | head -n1') ($(( $(date +%s) - t0 ))s)"
+    checks_after_create
+
+    # ---------------------------------------------------------- install
+    step "make install"
+    t0=$(date +%s)
+    mk install >>"$LOG" 2>&1 || abort "make install"
+    pass "make install ($(( $(date +%s) - t0 ))s)"
+
+    if [[ -n "$SAMPLE" ]]; then
+        step "make sample-data"
+        t0=$(date +%s)
+        mk sample-data >>"$LOG" 2>&1 || abort "make sample-data"
+        pass "make sample-data ($(( $(date +%s) - t0 ))s)"
+    fi
+fi
 
 # ----------------------------------------------------------------- checks
 step "storefront, admin, APIs"
@@ -222,6 +279,23 @@ c="$(code "https://${HOST}/rest/V1/directory/countries")"
 if [[ "$c" == 200 ]]; then pass "REST /V1/directory/countries 200"; else fail "REST -> $c"; fi
 g="$("${CURL[@]}" -H 'Content-Type: application/json' -d '{"query":"{ storeConfig { store_code base_currency_code } }"}' "https://${HOST}/graphql")"
 if [[ "$g" == *'"store_code"'* ]]; then pass "GraphQL storeConfig"; else fail "GraphQL -> ${g:0:200}"; fi
+
+if [[ -n "$SAMPLE" ]]; then
+    step "sample data"
+    rows() { php_x "n98-magerun2.phar db:query \"SELECT COUNT(*) AS n FROM $1\"" 2>>"$LOG" | tr -dc '0-9'; }
+    n="$(rows catalog_product_entity)"
+    if [[ "${n:-0}" -ge 2000 ]]; then pass "the catalog holds $n products"; else fail "the catalog holds '${n}' products (expected about 2000)"; fi
+    n="$(rows "catalog_product_entity WHERE type_id = 'downloadable'")"
+    if [[ "${n:-0}" -ge 1 ]]; then pass "downloadable products are there ($n)"; else fail "no downloadable products: their files were not found"; fi
+    n="$(rows cms_block)"; w="$(rows widget_instance)"
+    if [[ "${n:-0}" -ge 10 && "${w:-0}" -ge 1 ]]; then pass "CMS blocks ($n) and widgets ($w)"; else fail "CMS blocks: '${n}', widgets: '${w}'"; fi
+    page="$("${CURL[@]}" -L "https://${HOST}/gear/bags.html")"
+    if grep -q 'product-item-link' <<<"$page" && grep -qE 'media/catalog/product/[^"]+\.jpg' <<<"$page"; then
+        pass "a category page lists products with their images"
+    else
+        fail "the category page /gear/bags.html shows no products"
+    fi
+fi
 
 step "indexers and search"
 if php_x 'bin/magento indexer:reindex' >>"$LOG" 2>&1; then pass "indexer:reindex"; else fail "indexer:reindex"; fi

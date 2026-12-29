@@ -108,7 +108,51 @@ help:  ## Show this help
 	@echo ""
 
 ##@ Setup (run these once after cloning)
-.PHONY: configure presets rebuild-config check cert ensure-cert
+.PHONY: configure presets rebuild-config check cert ensure-cert new new-done
+# From an empty checkout to a store that answers. Each step is the target
+# of the same name, run in a sub-make so that the .env written by the
+# first one is read by the next. Nothing is started over an httpdocs/ that
+# already holds something.
+NEW_STEP = $(MAKE) --no-print-directory
+new:  ## New store in one go: configure (unless .env exists), up, create-project, install. Optional PRESET= PROJECT_NAME= DOMAIN= REPO= SAMPLE_DATA=yes
+	@SECONDS=0; \
+	leftover="$$(find httpdocs -mindepth 1 -maxdepth 1 ! -name .gitkeep -print -quit 2>/dev/null)"; \
+	if [[ -n "$$leftover" ]]; then \
+	    echo "✗ httpdocs/ is not empty ($$leftover): 'make new' starts from nothing, so nothing was changed." >&2; \
+	    echo "  For a project that is already there: 'make up', then 'make composer-install' or 'make install'." >&2; \
+	    exit 1; \
+	fi; \
+	if [[ -f .env ]]; then \
+	    if [[ -n "$(PRESET)$(FILE)" ]]; then \
+	        echo "✗ this checkout is already configured (.env), nothing was changed." >&2; \
+	        echo "  'make new' without PRESET= / FILE= builds the store from that configuration;" >&2; \
+	        echo "  'make configure PRESET=...' replaces it first." >&2; \
+	        exit 1; \
+	    fi; \
+	    echo ">> using the configuration in .env"; \
+	else \
+	    $(NEW_STEP) configure; \
+	fi; \
+	$(NEW_STEP) up; \
+	$(NEW_STEP) create-project; \
+	$(NEW_STEP) install; \
+	if [[ "$(SAMPLE_DATA)" =~ ^(yes|1|true)$$ ]]; then $(NEW_STEP) sample-data; fi; \
+	NEW_MINUTES="$$(( (SECONDS + 30) / 60 ))" $(NEW_STEP) new-done
+
+# The last lines of `make new`: a target of its own because SITE_HOST is
+# only known to a make that started after .env was written.
+new-done:
+	@ip="$$($(DC) exec -T web hostname -i 2>/dev/null | tr -d '[:space:]' || true)"; \
+	echo ""; \
+	echo "✓ Store ready$${NEW_MINUTES:+ in about $$NEW_MINUTES min}: https://$(SITE_HOST)/   (admin: /admin, user and password are ADMIN_USER / ADMIN_PASSWORD in .env)"; \
+	if [[ -z "$$ip" ]] || ! grep -qxF "$$ip $(SITE_HOST)" /etc/hosts 2>/dev/null; then \
+	    echo ""; \
+	    echo "  One step left, so that your browser finds the domain:"; \
+	    echo ""; \
+	    echo "      make sethostip      (writes it into /etc/hosts, asks for your sudo password)"; \
+	fi; \
+	echo ""
+
 configure:  ## Configure the stack. Interactive (Quick/Custom), or PRESET=name [PROJECT_NAME=x DOMAIN=x.local USE_NODE=yes] / FILE=path for non-interactive
 	@if [[ -n "$(PRESET)" ]]; then \
 	    PRESET="$(PRESET)" \
@@ -264,7 +308,7 @@ setdomain: check  ## Change the local domain (usage: make setdomain DOMAIN=newna
 	fi
 
 ##@ Magento workflows
-.PHONY: create-project install import-db composer-install
+.PHONY: create-project install sample-data import-db composer-install
 create-project: check  ## New Magento / MageOS project in httpdocs/, release from .env (optional REPO= PACKAGE= VERSION=)
 	@$(PHP_EXEC) env \
 	    CP_REPO="$(or $(call cli,REPO),$(CP_REPO))" \
@@ -274,6 +318,11 @@ create-project: check  ## New Magento / MageOS project in httpdocs/, release fro
 
 install: check  ## Fresh Magento setup:install (uses ADMIN_*/MYSQL_* from .env)
 	@$(PHP_EXEC) bash -c 'cd /var/www/html && /usr/local/bin/install.sh'
+
+sample-data: check  ## Add Magento's sample catalog (products, categories, CMS pages) to an installed store
+	@$(PHP_EXEC) test -x /usr/local/bin/sample-data.sh \
+	    || { echo "✗ the php-fpm image predates this command: run 'make up' first" >&2; exit 1; }
+	@$(PHP_EXEC) /usr/local/bin/sample-data.sh
 
 import-db: check  ## Import a DB dump. Usage: make import-db [FILE=path]
 	@DUMP="$${FILE:-db_dumps/latest_dbdump.sql.gz}"; \
@@ -371,8 +420,9 @@ test:  ## Run fast smoke tests (configure + render + validate, no docker run)
 test-full:  ## Run full smoke tests (also pulls images and brings stack up)
 	@bash tests/smoke.sh --full
 
-test-e2e:  ## Install a real store in a throwaway copy and exercise it (10-20 min; optional PRESET= REPO= KEEP=1)
-	@bash tests/e2e.sh "$(or $(PRESET),mageos-latest)" "$(call cli,REPO)" "$(call cli,KEEP)"
+test-e2e:  ## Install a real store in a throwaway copy and exercise it (10-20 min; optional PRESET= REPO= KEEP=1 NEW=1 SAMPLE_DATA=yes)
+	@E2E_NEW="$(call cli,NEW)" E2E_SAMPLE_DATA="$(call cli,SAMPLE_DATA)" \
+	    bash tests/e2e.sh "$(or $(PRESET),mageos-latest)" "$(call cli,REPO)" "$(call cli,KEEP)"
 
 ##@ Cleanup
 .PHONY: clean-all

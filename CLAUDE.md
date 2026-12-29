@@ -25,9 +25,13 @@ The full command list is in the [README](README.md#command-reference). Run `make
 
 Walk through one of the three scenarios in [docs/INSTALL.md](docs/INSTALL.md), depending on what they have:
 
-1. **Nothing yet, want fresh install** → Scenario A (fresh Magento) or B (fresh MageOS). Ask which platform; if unsure, MageOS is friendlier (no Adobe Marketplace credentials). The code comes from `make create-project` (repository, package and version from `.env`; `REPO=` / `PACKAGE=` / `VERSION=` override), then `make install`. For Magento without Marketplace keys: `make create-project REPO=https://mirror.mage-os.org/`.
+1. **Nothing yet, want fresh install** → Scenario A (fresh Magento) or B (fresh MageOS). Ask which platform; if unsure, MageOS is friendlier (no Adobe Marketplace credentials). One command does it all: `make new PRESET=<preset> PROJECT_NAME=<name> [DOMAIN=] [REPO=] [SAMPLE_DATA=yes]` (configure unless `.env` exists, up, create-project, install; it refuses an `httpdocs/` that is not empty, and `PRESET=` over an existing `.env`), then `make sethostip`. Step by step, the code comes from `make create-project` (repository, package and version from `.env`; `REPO=` / `PACKAGE=` / `VERSION=` override), then `make install`. For Magento without Marketplace keys: `make create-project REPO=https://mirror.mage-os.org/`.
 2. **They have a Git repo already** → Scenario C (clone existing). Make sure they put it in `httpdocs/` directly, not in a subfolder.
 3. **They have a DB dump too** → After Scenario C, run `make import-db FILE=path/to/dump.sql.gz`.
+
+### "I want products to test with" / sample data
+
+`make sample-data` on an installed development store (5-10 minutes, safe to repeat), or `SAMPLE_DATA=yes` on `make new`. It runs `sampledata:deploy`, moves the downloadable products' files to where the installer looks for them, synchronises the media gallery, then `setup:upgrade`, reindex and cache flush. It stops on a store in production mode. With code from `repo.magento.com` it lends the Marketplace keys of the container's Composer home to `var/composer_home/auth.json` for the download and removes them again; never tell the user to copy keys into the project by hand for this.
 
 ### "Set this up without answering 8 questions"
 
@@ -199,6 +203,7 @@ Always remind the user that `make rebuild` drops the database. It saves an autom
 | `make clean-all` | Wipes DB + deletes `.env` and `compose.yaml`. |
 | `make snapshot-restore` | Replaces the current database with the snapshot. |
 | Any of the above with `SNAPSHOT=no` | Skips the automatic snapshot: nothing to go back to. |
+| `make new` over a project | It refuses an `httpdocs/` that is not empty and a `PRESET=` over an existing `.env`. Never empty `httpdocs/` or delete `.env` to get past that: ask what the user wants to keep. |
 | `make test` / `make test-full` in a configured checkout | `tests/smoke.sh` deletes `.env` and `compose.yaml` in the repo root as it goes. It refuses to start there; never pass `SMOKE_OVERWRITE=1` for the user. `make test-e2e` is the safe one: it works on a throwaway copy. |
 | `rm` anywhere in `httpdocs/` | That's the user's actual code. |
 | `rm` anywhere in `db_dumps/` | Their backups. |
@@ -221,9 +226,9 @@ For each of these, ask explicitly: "This will [destroy X]. Are you sure?"
 The repo has its own smoke test harness for the bootstrap itself (not for the user's Magento code):
 
 - `make test` — fast: runs `tests/smoke.sh`, which renders `compose.yaml` from each fixture in `tests/fixtures/` (`minimal.env`, `full-stack.env`, `mageos.env`, `mageos-3.env`, `mageos-4.env`, `magento-249.env`, `valkey.env`) and validates the YAML. Requires `pyyaml`. Takes seconds.
-  It also checks that `PREBUILT_IMAGES=yes` points the php-fpm build at `<repository>:<php>`, that a pinned Composer / n98 version falls back to the local `base` stage, that `make configure` over an existing `.env` re-derives the cache / Varnish tags from the matrix, that every core service has a healthcheck, that `PUBLISH_PORTS=no` leaves no host port, and that php-fpm gets `host.docker.internal`, the admin keys, `USE_VARNISH` and `XDEBUG` (off in a new `.env`).
+  It also checks that `PREBUILT_IMAGES=yes` points the php-fpm build at `<repository>:<php>`, that a pinned Composer / n98 version falls back to the local `base` stage, that `make configure` over an existing `.env` re-derives the cache / Varnish tags from the matrix, that every core service has a healthcheck, that `PUBLISH_PORTS=no` leaves no host port, that php-fpm gets `host.docker.internal`, the admin keys, `USE_VARNISH` and `XDEBUG` (off in a new `.env`), and that `make new` runs its steps in order and refuses a configured checkout or a non-empty `httpdocs/` (Docker Compose is replaced by a recorder there, nothing is started).
 - `make test-full`: `make test` plus actually `docker compose up --wait`-ing each fixture (healthchecks must pass), curl-ing the stack and creating a trigger as the database user (the MySQL binary-log regression), resolving `host.docker.internal` in php-fpm, and switching Xdebug on and off with the two targets. Takes minutes; needs Docker. CI runs this on `main` pushes only.
-- `make test-e2e [PRESET=mageos-latest] [REPO=...] [KEEP=1]`: `tests/e2e.sh`: copies the checkout to a temp folder, then configure, up, create-project, install and about 30 checks on a real store (HTTP, admin login with an admin of its own, search, cache, sessions, mail, Varnish as `make install` left it, wrappers, snapshots). 10-20 minutes, needs network. Not in CI. Magento presets need Marketplace keys or `REPO=https://mirror.mage-os.org/`.
+- `make test-e2e [PRESET=mageos-latest] [REPO=...] [KEEP=1] [NEW=1] [SAMPLE_DATA=yes]`: `tests/e2e.sh`: copies the checkout to a temp folder, then configure, up, create-project, install (`NEW=1`: all four through `make new`) and about 30 checks on a real store (`SAMPLE_DATA=yes` adds the sample catalog and four checks on it) (HTTP, admin login with an admin of its own, search, cache, sessions, mail, Varnish as `make install` left it, wrappers, snapshots). 10-20 minutes, needs network. Not in CI. Magento presets need Marketplace keys or `REPO=https://mirror.mage-os.org/`.
 
 CI (`.github/workflows/smoke.yml`) runs three jobs on every push/PR:
 1. **fast** — `make test`
