@@ -8,8 +8,9 @@
 #
 # What runs: configure, up, create-project, install, then checks on the
 # storefront, the admin login, REST, GraphQL, search, cache, sessions, mail,
-# Varnish and RabbitMQ (when the stack has them), make doctor, the bin/
-# wrappers and the database snapshots. Needs Docker and network access and takes 10-20
+# Varnish and RabbitMQ (when the stack has them), a second store view on a
+# domain of its own (EXTRA_DOMAINS), make doctor, the bin/ wrappers and the
+# database snapshots. Needs Docker and network access and takes 10-20
 # minutes, most of it Composer.
 #
 # NEW=1 (E2E_NEW=1 without make) takes the four steps in one `make new`.
@@ -355,14 +356,75 @@ if [[ "$USE_VARNISH" == "yes" ]]; then
     fi
 fi
 
-# make doctor on a store that works: everything passes, except that this
-# throwaway domain is not in /etc/hosts (writing it needs sudo).
+# A second store view on a domain of its own. EXTRA_DOMAINS makes nginx
+# serve the domain and hand Magento the store code, puts the name into the
+# certificate and lets php-fpm resolve it. The domain is not under SITE_HOST,
+# so the certificate's wildcard does not cover it by itself.
+step "a second domain for a second store view"
+EXTRA_HOST="${PROJECT}-second.test"
+cat > "$W/e2e-store.php" <<'PHP'
+<?php
+chdir('/var/www/html');
+require 'app/bootstrap.php';
+$om = \Magento\Framework\App\Bootstrap::create(BP, $_SERVER)->getObjectManager();
+$om->get(\Magento\Framework\App\State::class)->setAreaCode('adminhtml');
+$default = $om->get(\Magento\Store\Model\StoreManagerInterface::class)->getDefaultStoreView();
+$store = $om->create(\Magento\Store\Model\Store::class);
+$store->setCode('second')->setName('Second')->setWebsiteId($default->getWebsiteId())
+    ->setGroupId($default->getStoreGroupId())->setIsActive(1)->setSortOrder(10)->save();
+echo 'store view second: id ', $store->getId(), "\n";
+PHP
+if dc exec -T -u www-data php-fpm php < "$W/e2e-store.php" >>"$LOG" 2>&1; then
+    pass "a second store view exists (code: second)"
+else
+    fail "the second store view could not be created"
+fi
+sed -i.bak "s/^EXTRA_DOMAINS=.*/EXTRA_DOMAINS=${EXTRA_HOST}:second/" "$W/.env" && rm -f "$W/.env.bak"
+if mk rebuild-config >>"$LOG" 2>&1 && mk up >>"$LOG" 2>&1; then
+    pass "make rebuild-config && make up apply EXTRA_DOMAINS=${EXTRA_HOST}:second"
+else
+    fail "make rebuild-config && make up with EXTRA_DOMAINS"
+fi
+# The address of the store view is the user's to set, as in docs/INSTALL.md.
+php_x "bin/magento config:set --scope=stores --scope-code=second web/unsecure/base_url https://${EXTRA_HOST}/ \
+    && bin/magento config:set --scope=stores --scope-code=second web/secure/base_url https://${EXTRA_HOST}/ \
+    && bin/magento indexer:reindex && bin/magento cache:flush" >>"$LOG" 2>&1 \
+    || fail "the base URLs of the second store view could not be set"
+CURL+=(--resolve "${EXTRA_HOST}:443:${WEB_ADDR}")
+"${CURL[@]}" -L -o "$W/second.html" "https://${EXTRA_HOST}/"
+c="$(code -L "https://${EXTRA_HOST}/")"
+if [[ "$c" == 200 ]] && grep -q "https://${EXTRA_HOST}/" "$W/second.html" && ! grep -q "https://${HOST}/" "$W/second.html"; then
+    pass "https://${EXTRA_HOST}/ answers 200 as the second store view (its links carry its own domain)"
+else
+    fail "https://${EXTRA_HOST}/ -> $c, or the page is not the second store view's"
+fi
+"${CURL[@]}" -L -o "$W/first.html" "https://${HOST}/"
+if grep -q "https://${HOST}/" "$W/first.html" && ! grep -q "https://${EXTRA_HOST}/" "$W/first.html"; then
+    pass "https://${HOST}/ is still the default store view"
+else
+    fail "the home page of ${HOST} carries links of ${EXTRA_HOST}"
+fi
+# The certificate nginx presents when asked for the new name.
+if grep -q 'does match' <<<"$(dc exec -T web sh -c "openssl s_client -connect 127.0.0.1:443 -servername '${EXTRA_HOST}' </dev/null 2>/dev/null | openssl x509 -noout -checkhost '${EXTRA_HOST}'" 2>>"$LOG")"; then
+    pass "the certificate nginx presents covers ${EXTRA_HOST}"
+else
+    fail "the certificate does not cover ${EXTRA_HOST}"
+fi
+if [[ -n "$(dc exec -T php-fpm getent hosts "$EXTRA_HOST" 2>>"$LOG")" ]]; then
+    pass "php-fpm resolves ${EXTRA_HOST}"
+else
+    fail "php-fpm cannot resolve ${EXTRA_HOST}"
+fi
+
+# make doctor on a store that works: everything passes, except that the
+# throwaway domains are not in /etc/hosts (writing them needs sudo).
 step "make doctor"
 doctor_out="$(mk doctor 2>>"$LOG")"
 printf '%s\n' "$doctor_out" >>"$LOG"
 other="$(grep '^✗' <<<"$doctor_out" | grep -v '^✗ hosts-file' | cut -c1-200)"
 if [[ -z "$other" ]] && grep -q '^✓ pages' <<<"$doctor_out" && grep -q '^✓ mail' <<<"$doctor_out" \
-   && grep -q '^✓ database' <<<"$doctor_out" && grep -q '^✓ base-url' <<<"$doctor_out"; then
+   && grep -q '^✓ database' <<<"$doctor_out" && grep -q '^✓ base-url' <<<"$doctor_out" \
+   && grep -q "^✓ extra-domains .*${EXTRA_HOST} opens the store view second" <<<"$doctor_out"; then
     pass "make doctor finds nothing to repair ($(grep -c '^✓' <<<"$doctor_out") checks pass; the hosts entry is not written here)"
 else
     fail "make doctor reports: ${other:-a missing check}"

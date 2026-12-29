@@ -76,6 +76,17 @@ USE_VARNISH="$(env_value USE_VARNISH)"
 PUBLISH_PORTS="$(env_value PUBLISH_PORTS)"
 HOST_OS="$(env_value HOST_OS)"
 [[ "$PUBLISH_PORTS" == "no" && "$HOST_OS" == "linux" ]] || PUBLISH_PORTS="yes"
+# Extra domains: "domain[:code[:store|website]]", comma separated.
+# EXTRA_SPEC keeps the ones that name a code, as "domain:code:type".
+EXTRA_HOSTS=()
+EXTRA_SPEC=""
+IFS=',' read -r -a extra_entries <<< "$(env_value EXTRA_DOMAINS)"
+for extra_entry in ${extra_entries[@]+"${extra_entries[@]}"}; do
+    IFS=':' read -r extra_domain extra_code extra_type _ <<< "$extra_entry"
+    [[ -n "$extra_domain" ]] || continue
+    EXTRA_HOSTS+=("$extra_domain")
+    [[ -z "$extra_code" ]] || EXTRA_SPEC+="${extra_domain}:${extra_code}:${extra_type:-store} "
+done
 
 template=""
 if [[ "$(git remote get-url origin 2>/dev/null)" == *magento-docker-bootstrap* ]]; then
@@ -187,8 +198,9 @@ if [[ ! -f httpdocs/app/etc/env.php ]]; then
 fi
 
 # Everything Magento knows about itself, read in one start of the framework.
-# DOCTOR_HOSTS: the domains this stack serves.
-DOMAINS="$HOST"
+# DOCTOR_HOSTS: the domains this stack serves. DOCTOR_EXTRA: the extra ones
+# that open a store view or a website of their own.
+DOMAINS="$HOST${EXTRA_HOSTS[*]:+ ${EXTRA_HOSTS[*]}}"
 cat > "$TMP/facts.php" <<'PHP'
 <?php
 error_reporting(E_ALL & ~E_DEPRECATED);
@@ -277,6 +289,33 @@ try {
     $fact('foreign_urls', implode(' ', $foreignUrls));
     $fact('foreign_cookies', implode(' ', $foreignCookies));
 
+    // Extra domains: the store view or website each one opens has to exist,
+    // and the address Magento has for it has to be that domain. A website
+    // opens its default store view.
+    $extra = [];
+    foreach (array_filter(explode(' ', (string) getenv('DOCTOR_EXTRA'))) as $entry) {
+        [$domain, $code, $type] = explode(':', $entry);
+        if ($type === 'website') {
+            $storeCode = $db->fetchOne(
+                'select s.code from ' . $t('store_website') . ' w'
+                . ' join ' . $t('store_group') . ' g on g.group_id = w.default_group_id'
+                . ' join ' . $t('store') . ' s on s.store_id = g.default_store_id'
+                . ' where w.code = ?',
+                [$code]
+            );
+        } else {
+            $storeCode = $db->fetchOne('select code from ' . $t('store') . ' where code = ?', [$code]);
+        }
+        if (!is_string($storeCode) || $storeCode === '') {
+            $extra[] = $domain . '=missing';
+            continue;
+        }
+        $url = (string) $config->getValue('web/secure/base_url', 'stores', $storeCode);
+        $at = strpos($url, '{{') === false ? (string) parse_url($url, PHP_URL_HOST) : $domain;
+        $extra[] = $domain . '=' . ($at === $domain ? 'ok' : 'at:' . $at);
+    }
+    $fact('extra_domains', implode(' ', $extra));
+
     $engine = (string) $config->getValue('catalog/search/engine');
     $fact('search_engine', $engine);
     $fact('search_host', (string) $config->getValue('catalog/search/' . $engine . '_server_hostname'));
@@ -300,7 +339,7 @@ try {
     echo 'FACTERROR ', str_replace(["\r", "\n"], ' ', get_class($e) . ': ' . $e->getMessage()), "\n";
 }
 PHP
-facts="$(dc exec -T -u www-data -e DOCTOR_HOSTS="$DOMAINS" php-fpm php -d memory_limit=1G < "$TMP/facts.php" 2>&1)"
+facts="$(dc exec -T -u www-data -e DOCTOR_HOSTS="$DOMAINS" -e DOCTOR_EXTRA="${EXTRA_SPEC% }" php-fpm php -d memory_limit=1G < "$TMP/facts.php" 2>&1)"
 fact() { sed -n "s/^FACT $1=//p" <<<"$facts" | head -n 1; }
 
 if [[ "$(fact complete)" != "1" ]]; then
@@ -369,6 +408,46 @@ else
     ok base-url "${HOST}$([[ -n "$(fact base_url)" ]] || echo ' (no address saved: Magento follows the request)')"
 fi
 
+# Each extra domain: its store view or website exists, and the address
+# Magento has for it is that domain.
+extra_ready=""
+if [[ "${#EXTRA_HOSTS[@]}" -gt 0 ]]; then
+    extra_state="$(fact extra_domains)"
+    extra_wrong=""
+    extra_fixes=()
+    extra_good=""
+    for extra_domain in "${EXTRA_HOSTS[@]}"; do
+        spec="$(tr ' ' '\n' <<<"$EXTRA_SPEC" | awk -F: -v d="$extra_domain" '$1 == d { print; exit }')"
+        if [[ -z "$spec" ]]; then
+            extra_good+="${extra_domain} opens the default store, "
+            continue
+        fi
+        IFS=':' read -r _ extra_code extra_type <<< "$spec"
+        if [[ "$extra_type" == "website" ]]; then what="website"; scope="websites"; else what="store view"; scope="stores"; fi
+        state="$(tr ' ' '\n' <<<"$extra_state" | awk -F= -v d="$extra_domain" '$1 == d { print $2; exit }')"
+        case "$state" in
+            ok)
+                extra_good+="${extra_domain} opens the ${what} ${extra_code}, "
+                extra_ready+="${extra_domain} "
+                ;;
+            at:*)
+                extra_wrong+="the ${what} '${extra_code}' of ${extra_domain} has the address '${state#at:}', so its pages go there; "
+                extra_fixes+=("bin/magento config:set --scope=${scope} --scope-code=${extra_code} web/unsecure/base_url https://${extra_domain}/" \
+                              "bin/magento config:set --scope=${scope} --scope-code=${extra_code} web/secure/base_url https://${extra_domain}/")
+                ;;
+            *)
+                extra_wrong+="${extra_domain} opens the ${what} '${extra_code}', which this Magento does not have; "
+                extra_fixes+=("create the ${what} '${extra_code}' in the admin (Stores > All Stores), or correct EXTRA_DOMAINS in .env and run: make rebuild-config && make up")
+                ;;
+        esac
+    done
+    if [[ -n "$extra_wrong" ]]; then
+        bad extra-domains "${extra_wrong%; }" "${extra_fixes[@]}" "make cache-flush"
+    else
+        ok extra-domains "${extra_good%, }"
+    fi
+fi
+
 engine="$(fact search_engine)"
 search_host="$(fact search_host)"
 if [[ -z "$search_host" ]]; then
@@ -395,46 +474,73 @@ resolve() {
         awk -v h="$1" '!/^[[:space:]]*#/ { for (i = 2; i <= NF; i++) if ($i == h) { print $1; exit } }' /etc/hosts
     fi
 }
-points_to="$(resolve "$HOST")"
-if [[ -z "$points_to" ]]; then
-    bad hosts-file "${HOST} is not known to this machine: the browser cannot find it" "make sethostip      (asks for your sudo password)"
-elif [[ "$points_to" == "$web_addr" || ( "$HOST_OS" == "linux" && "$points_to" == "$web_ip" ) ]]; then
-    ok hosts-file "${HOST} is ${points_to}"
+unknown=""
+elsewhere=""
+known_at=""
+for domain in $DOMAINS; do
+    points_to="$(resolve "$domain")"
+    if [[ -z "$points_to" ]]; then
+        unknown+="${domain}, "
+    elif [[ "$points_to" == "$web_addr" || ( "$HOST_OS" == "linux" && "$points_to" == "$web_ip" ) ]]; then
+        known_at="$points_to"
+    else
+        elsewhere+="${domain} points at ${points_to}, "
+    fi
+done
+if [[ "$DOMAINS" == *" "* ]]; then are="are"; else are="is"; fi
+if [[ -n "$unknown" ]]; then
+    if [[ "$unknown" == *", "*", " ]]; then verb="are"; it="them"; else verb="is"; it="it"; fi
+    bad hosts-file "${unknown%, } ${verb} not known to this machine: the browser cannot find ${it}" "make sethostip      (asks for your sudo password)"
+elif [[ -n "$elsewhere" ]]; then
+    bad hosts-file "${elsewhere}this project answers at ${web_addr}" "make sethostip      (asks for your sudo password)"
 else
-    bad hosts-file "${HOST} points at ${points_to}, this project answers at ${web_addr}" "make sethostip      (asks for your sudo password)"
+    ok hosts-file "${DOMAINS// /, } ${are} ${known_at}"
 fi
 
 admin="$(fact admin)"
 if ! command -v curl >/dev/null 2>&1; then
     note pages "curl is not installed on this machine: pages, certificate trust and Varnish are not checked"
 else
-    site() { curl -sk --max-time 120 --resolve "${HOST}:443:${web_addr}" "$@"; }
-    wrong=""
-    worst=""
-    pages_ok=""
-    # Redirects are followed by hand and only on this domain: a store with
-    # the address of another place must not make us call that place.
-    for path in / /customer/account/login/ "/${admin}/"; do
-        url="https://${HOST}${path}"
-        code=000
+    resolve_args=()
+    for domain in $DOMAINS; do resolve_args+=(--resolve "${domain}:443:${web_addr}"); done
+    site() { curl -sk --max-time 120 "${resolve_args[@]}" "$@"; }
+    # walk <domain> <path>: the status the page ends on. Redirects are
+    # followed by hand and only on that domain (to:<host> otherwise): a store
+    # with the address of another place must not make us call that place.
+    walk() {
+        local url="https://$1$2" code=000 next next_host
         for _ in 1 2 3 4 5 6; do
             read -r code next < <(site -o /dev/null -w '%{http_code} %{redirect_url}\n' "$url")
             [[ "${code:-000}" =~ ^30[1278]$ && -n "${next:-}" ]] || break
             next_host="$(sed -E 's#^[a-z]+://([^/:]+).*#\1#' <<<"$next")"
-            if [[ "$next_host" != "$HOST" ]]; then code="to:${next_host}"; break; fi
+            if [[ "$next_host" != "$1" ]]; then code="to:${next_host}"; break; fi
             url="${next/#http:/https:}"
         done
+        echo "${code:-000}"
+    }
+    wrong=""
+    worst=""
+    pages_ok=""
+    # The three pages of the main domain, then the home page of each extra
+    # domain that passed the check above.
+    pages=("${HOST} /" "${HOST} /customer/account/login/" "${HOST} /${admin}/")
+    for domain in $extra_ready; do pages+=("${domain} /"); done
+    for page in "${pages[@]}"; do
+        domain="${page%% *}"
+        path="${page#* }"
+        if [[ "$domain" == "$HOST" ]]; then label="$path"; else label="https://${domain}${path}"; fi
+        code="$(walk "$domain" "$path")"
         if [[ "$code" == to:* ]]; then
-            wrong+="${path} redirects to ${code#to:}, "
+            wrong+="${label} redirects to ${code#to:}, "
             worst="${worst:-redirect}"
         elif [[ "${code:-000}" != "200" ]]; then
-            wrong+="${path} answers ${code:-nothing}, "
+            wrong+="${label} answers ${code:-nothing}, "
             worst="${worst:-$code}"
         fi
     done
     if [[ -z "$wrong" ]]; then
         pages_ok=1
-        ok pages "home, customer login and /${admin}/ answer 200"
+        ok pages "home, customer login and /${admin}/ answer 200${extra_ready:+; so does the home page of ${extra_ready% }}"
     else
         case "$worst" in
             redirect) hint="a saved address of another place: see base-url above" ;;
@@ -451,12 +557,19 @@ else
     crt=/etc/nginx/certs/magento_site/server.crt
     if ! dc exec -T web openssl x509 -noout -checkend 0 -in "$crt" >/dev/null 2>&1 </dev/null; then
         bad certificate "expired or unreadable" "docker compose restart web      (the container issues a new one; for a trusted one: make cert)"
-    elif ! grep -q 'does match' <<<"$(dc exec -T web openssl x509 -noout -checkhost "$HOST" -in "$crt" 2>/dev/null </dev/null)"; then
-        bad certificate "does not cover ${HOST}" "docker compose restart web      (the container issues a new one; for a trusted one: make cert)"
-    elif curl -s -o /dev/null --max-time 60 --resolve "${HOST}:443:${web_addr}" "https://${HOST}/health_check.php" 2>/dev/null; then
-        ok certificate "covers ${HOST} and is trusted by this machine"
     else
-        ok certificate "covers ${HOST}; self-signed, so the browser asks once ('make cert' gives a trusted one)"
+        uncovered=""
+        for domain in $DOMAINS; do
+            grep -q 'does match' <<<"$(dc exec -T web openssl x509 -noout -checkhost "$domain" -in "$crt" 2>/dev/null </dev/null)" \
+                || uncovered+="${domain}, "
+        done
+        if [[ -n "$uncovered" ]]; then
+            bad certificate "does not cover ${uncovered%, }" "docker compose restart web      (the container issues a new one; for a trusted one: make cert)"
+        elif curl -s -o /dev/null --max-time 60 --resolve "${HOST}:443:${web_addr}" "https://${HOST}/health_check.php" 2>/dev/null; then
+            ok certificate "covers ${DOMAINS// /, } and is trusted by this machine"
+        else
+            ok certificate "covers ${DOMAINS// /, }; self-signed, so the browser asks once ('make cert' gives a trusted one)"
+        fi
     fi
 
     # ---- Varnish: configured, and really purged by Magento ----------------

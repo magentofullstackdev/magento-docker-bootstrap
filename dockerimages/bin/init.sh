@@ -802,7 +802,7 @@ cat <<EOF
 
 ${C_BOLD}─── Summary ──────────────────────────────────────────${C_RESET}
   Project name      : ${C_GREEN}${PROJECT_NAME}${C_RESET}
-  Local domain      : ${C_GREEN}${SITE_HOST}${C_RESET}
+  Local domain      : ${C_GREEN}${SITE_HOST}${EXTRA_DOMAINS:+  (and EXTRA_DOMAINS: ${EXTRA_DOMAINS})}${C_RESET}
   Platform          : ${C_GREEN}${FLAVOUR} ${MAGENTO_VERSION}${C_RESET}
   PHP               : ${C_GREEN}${PHP_VERSION}${C_RESET}
   php-fpm image     : ${C_GREEN}${PHP_IMAGE_SUMMARY} (composer:${COMPOSER_VERSION})${C_RESET}
@@ -836,6 +836,15 @@ COMPOSE_PROJECT_NAME=${PROJECT_NAME}
 PROJECT_NAME=${PROJECT_NAME}
 SITE_HOST=${SITE_HOST}
 SITE_NAME=${SITE_NAME}
+
+# More domains for the same store (multi-store, multi-website). Comma
+# separated, each one as domain[:code[:store|website]]:
+#   EXTRA_DOMAINS=de.shop.local:german,fr.shop.local:fr_site:website
+# nginx serves them and tells Magento which store view or website each one
+# opens; the certificate, php-fpm, \`make sethostip\` and \`make doctor\`
+# follow. After a change: \`make rebuild-config && make up\`, then
+# \`make sethostip\`. The base URLs in Magento are yours to set.
+EXTRA_DOMAINS=${EXTRA_DOMAINS:-}
 
 FLAVOUR=${FLAVOUR_KEY}
 MAGENTO_VERSION=${MAGENTO_VERSION}

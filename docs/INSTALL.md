@@ -175,6 +175,41 @@ What it does beyond `bin/magento sampledata:deploy` and `setup:upgrade`:
 
 It is meant for development stores and stops on one in production mode (`setup:upgrade` would leave it without compiled code).
 
+## More domains (multi-store)
+
+One Magento, several store views or websites, each on a domain of its own. The example: the default store on `shop.local`, a German store view on `de.shop.local`.
+
+1. Create the store view in the admin: Stores > Settings > All Stores > Create Store View. Note its code (`german`). For a second website create the website, a store and a store view, and note the code of the website.
+
+2. Tell the stack about the domain. In `.env`:
+
+   ```bash
+   EXTRA_DOMAINS=de.shop.local:german
+   ```
+
+   An entry is `domain[:code[:store|website]]`; several are separated by commas, without spaces. `b2b-shop.local:b2b:website` opens the website `b2b`. A domain without a code opens the default store.
+
+3. Apply it:
+
+   ```bash
+   make rebuild-config && make up      # nginx, the certificate and php-fpm follow; the database is kept
+   make sethostip                      # writes every domain into /etc/hosts
+   ```
+
+4. Give the store view its address in Magento:
+
+   ```bash
+   bin/magento config:set --scope=stores --scope-code=german web/unsecure/base_url https://de.shop.local/
+   bin/magento config:set --scope=stores --scope-code=german web/secure/base_url https://de.shop.local/
+   make cache-flush
+   ```
+
+   For a website it is `--scope=websites --scope-code=b2b`.
+
+5. `make doctor` checks the whole chain: the code exists, the address fits, the domain resolves, the page answers, the certificate names the domain.
+
+Without step 4 the new domain sends the visitor back to the first one: Magento takes a store's address from its base URL, not from the request.
+
 ## Composer refuses to install: security advisories
 
 Composer 2.9 and later refuse to resolve a package version that has a known security advisory. The php-fpm image ships the current Composer 2.x, so this applies here. Every release of the matrix except MageOS 4.2.0 pins at least one such dependency, and a plain `composer create-project` ends with:

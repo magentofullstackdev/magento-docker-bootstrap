@@ -28,6 +28,11 @@ CONFIGURE_ENV := env $(foreach k,$(CONFIGURE_FRESH_KEYS),$(if $(filter file,$(or
 
 PROJECT       ?= $(COMPOSE_PROJECT_NAME)
 SITE_HOST     ?= magento.local
+# Every domain the store answers on: SITE_HOST, then the domain part of each
+# EXTRA_DOMAINS entry (domain[:code[:store|website]], comma separated).
+comma         := ,
+EXTRA_ENTRIES := $(subst $(comma), ,$(EXTRA_DOMAINS))
+ALL_HOSTS     := $(SITE_HOST) $(foreach entry,$(EXTRA_ENTRIES),$(firstword $(subst :, ,$(entry))))
 PHP_EXEC      := $(DC) exec -u www-data php-fpm
 PHP_EXEC_ROOT := $(DC) exec php-fpm
 
@@ -87,6 +92,11 @@ define BANNER
 @echo "      Accedi:"
 @echo ""
 @echo "      Web server:   https://$(SITE_HOST)/"
+@for entry in $(EXTRA_ENTRIES); do \
+    IFS=: read -r domain code kind <<< "$$entry"; \
+    if [[ "$$kind" == website ]]; then kind="website"; else kind="store view"; fi; \
+    echo "                    https://$$domain/$${code:+  ($$kind $$code)}"; \
+done
 @echo "      PHPMyAdmin:   $(URL_PMA)"
 @echo "      Local emails: $(URL_MAIL)"
 @echo "      Database:     $(DB_ADDRESS)"
@@ -145,7 +155,11 @@ new-done:
 	@ip="$$($(DC) exec -T web hostname -i 2>/dev/null | tr -d '[:space:]' || true)"; \
 	echo ""; \
 	echo "✓ Store ready$${NEW_MINUTES:+ in about $$NEW_MINUTES min}: https://$(SITE_HOST)/   (admin: /admin, user and password are ADMIN_USER / ADMIN_PASSWORD in .env)"; \
-	if [[ -z "$$ip" ]] || ! grep -qxF "$$ip $(SITE_HOST)" /etc/hosts 2>/dev/null; then \
+	known=yes; \
+	for host in $(ALL_HOSTS); do \
+	    grep -qxF "$$ip $$host" /etc/hosts 2>/dev/null || known=no; \
+	done; \
+	if [[ -z "$$ip" || "$$known" == no ]]; then \
 	    echo ""; \
 	    echo "  One step left, so that your browser finds the domain:"; \
 	    echo ""; \
@@ -299,15 +313,18 @@ open: check  ## Open the store in your browser (P=/admin for another page)
 	else echo "!  no way to open a browser found on this machine"; fi; \
 	echo ">> $$url"
 
-sethostip: check  ## Add `<web-IP> $(SITE_HOST)` to /etc/hosts (sudo required)
+sethostip: check  ## Point the project's domains (SITE_HOST, EXTRA_DOMAINS) at it in /etc/hosts (sudo required)
 	@IP="$$($(DC) exec web hostname -i | tr -d '[:space:]')"; \
 	    if [[ -z "$$IP" ]]; then echo "✗ couldn't read web container IP — is it up?"; exit 1; fi; \
-	    if grep -qE "[[:space:]]$(SITE_HOST)$$" /etc/hosts; then \
-	        echo ">> $(SITE_HOST) already in /etc/hosts — replacing line"; \
-	        sudo sed -i.bak -E "/[[:space:]]$(SITE_HOST)$$/d" /etc/hosts; \
-	    fi; \
-	    echo "$$IP $(SITE_HOST)" | sudo tee -a /etc/hosts >/dev/null; \
-	    echo "✓ /etc/hosts → $$IP $(SITE_HOST)"
+	    for host in $(ALL_HOSTS); do \
+	        line="[[:space:]]$${host//./\\.}\$$"; \
+	        if grep -qE "$$line" /etc/hosts; then \
+	            echo ">> $$host already in /etc/hosts: replacing its line"; \
+	            sudo sed -i.bak -E "/$$line/d" /etc/hosts; \
+	        fi; \
+	        echo "$$IP $$host" | sudo tee -a /etc/hosts >/dev/null; \
+	        echo "✓ /etc/hosts → $$IP $$host"; \
+	    done
 
 setdomain: check  ## Change the local domain (usage: make setdomain DOMAIN=newname.local)
 	@if [[ -z "$(DOMAIN)" ]]; then echo "✗ usage: make setdomain DOMAIN=foo.local"; exit 1; fi

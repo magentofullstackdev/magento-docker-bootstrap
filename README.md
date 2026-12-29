@@ -163,7 +163,7 @@ Run `make help` to see the same list grouped and coloured.
 | Command | What it does |
 |---|---|
 | `make myip` | Print the nginx container's IP. |
-| `make sethostip` | Append `<web-IP> $SITE_HOST` to `/etc/hosts` (sudo). Re-runs replace the existing line. |
+| `make sethostip` | Write the project's domains (`SITE_HOST` and those of `EXTRA_DOMAINS`) into `/etc/hosts` (sudo). Re-runs replace the existing lines. |
 | `make setdomain DOMAIN=foo.local` | Update `SITE_HOST` in `.env` and re-render `compose.yaml`. Apply with `make up`: no image is rebuilt, the database is kept, the certificate follows the new name. |
 | `make subnets` | List Docker networks with their subnets — handy when debugging subnet conflicts. |
 | `make open` | Open the store in your browser. `P=/admin` opens another page. |
@@ -234,7 +234,7 @@ The state is the `XDEBUG` key in `.env`, applied each time `php-fpm` starts, so 
 NOT READY: 2 checks failed.
 ```
 
-What it looks at: `.env` against `compose.yaml` and against the running containers, container health, file ownership, whether Magento starts and its database matches the code, indexers, addresses saved in the database that belong to another place (base URLs, cookie domain: the usual trouble after importing a dump), the search host, whether the domain resolves, three pages, the certificate, Varnish (settings, and a real purge), mail (PHP `mail()` into Mailpit, and a Magento that would send through a real SMTP server), Xdebug.
+What it looks at: `.env` against `compose.yaml` and against the running containers, container health, file ownership, whether Magento starts and its database matches the code, indexers, addresses saved in the database that belong to another place (base URLs, cookie domain: the usual trouble after importing a dump), the extra domains (the store view or website exists and has that address), the search host, whether the domain resolves, three pages, the certificate, Varnish (settings, and a real purge), mail (PHP `mail()` into Mailpit, and a Magento that would send through a real SMTP server), Xdebug.
 
 It changes no setting and no data. With Varnish the page cache is cleaned once, and one test mail goes through Mailpit and is deleted again. The command fails (non-zero exit code) when a check fails, so it also works in a script. It needs `curl` on your machine for the page checks.
 
@@ -275,7 +275,23 @@ sudo apt install mkcert libnss3-tools     # once per machine (brew install mkcer
 make cert                                 # once per project; asks for your password the first time
 ```
 
-After that the certificate follows the project: `make up` renews it and re-issues it when you change the domain with `make setdomain`. Nothing in the folder is committed.
+After that the certificate follows the project: `make up` renews it and re-issues it when you change the domain with `make setdomain` or add one to `EXTRA_DOMAINS`. Nothing in the folder is committed.
+
+## More domains: store views and websites
+
+A Magento with several store views or websites usually gives each one a domain. `EXTRA_DOMAINS` in `.env` lists them, comma separated and without spaces, each as `domain[:code[:store|website]]`:
+
+```bash
+EXTRA_DOMAINS=de.shop.local:german,b2b-shop.local:b2b:website
+```
+
+Then `make rebuild-config && make up` and `make sethostip`. From there on:
+
+- nginx serves every domain and hands Magento the code of the one that was asked for (`MAGE_RUN_CODE` and `MAGE_RUN_TYPE`), with Varnish in front or without. A domain without a code opens the default store.
+- The certificate names them: the self-signed one is created again, and `make cert` (or the next `make up`, where mkcert is set up) issues a new trusted one.
+- php-fpm resolves them, `make sethostip` writes them, `make up` prints them and `make doctor` checks them.
+
+Magento's side stays yours: the store view or website has to exist (Stores > All Stores in the admin), and its base URL has to be its domain, otherwise Magento sends the visitor back to the first domain. `make doctor` names what is missing and prints the commands; the whole way is in [docs/INSTALL.md](docs/INSTALL.md#more-domains-multi-store).
 
 ## Several projects at once
 

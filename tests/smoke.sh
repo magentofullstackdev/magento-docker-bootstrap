@@ -159,6 +159,12 @@ assert php['environment'].get('USE_VARNISH') == env['USE_VARNISH'], 'php-fpm USE
 # Xdebug is opt-in: the entrypoint of php-fpm reads this key at each start
 assert php['environment'].get('XDEBUG') == '\${XDEBUG:-off}', 'php-fpm does not get XDEBUG from .env'
 assert env.get('XDEBUG') == 'off', 'a new .env must say XDEBUG=off'
+# extra domains: nginx gets the list as it is, php-fpm resolves every domain
+assert 'EXTRA_DOMAINS' in env, 'a new .env must carry the EXTRA_DOMAINS key'
+assert svc['web']['environment'].get('EXTRA_DOMAINS') == env['EXTRA_DOMAINS'], 'web does not get EXTRA_DOMAINS from .env'
+known = [h.split(':')[0] for h in php.get('extra_hosts', [])]
+for domain in [env['SITE_HOST']] + [e.split(':')[0] for e in env['EXTRA_DOMAINS'].split(',') if e]:
+    assert domain in known, f'php-fpm cannot resolve {domain}'
 print('services:', sorted(d['services'].keys()), 'ids:', env['HOST_UID'] + ':' + env['HOST_GID'])
 " > /tmp/smoke-yaml.log 2>&1; then
             pass "compose.yaml structurally valid ($(grep services: /tmp/smoke-yaml.log | head -1))"
@@ -230,6 +236,42 @@ print('services:', sorted(d['services'].keys()), 'ids:', env['HOST_UID'] + ':' +
         fail "$fixture_name (nginx did not respond after 60s)"
         docker compose ps | sed 's/^/    /'
         docker compose logs --tail=30 web | sed 's/^/    /'
+    fi
+
+    # 7b. Extra domains (EXTRA_DOMAINS of the fixture): nginx hands PHP the
+    # store or website code of the domain that was asked for, through
+    # Varnish too, and the certificate names every domain. A probe stands in
+    # for Magento's pub/health_check.php, which the vhost passes to PHP.
+    local extra got want covered entry d c t
+    extra="$(sed -n 's/^EXTRA_DOMAINS=//p' .env)"
+    if [[ -n "$extra" && -e httpdocs/pub ]]; then
+        info "httpdocs/pub exists - extra domain check skipped"
+    elif [[ -n "$extra" ]]; then
+        mkdir httpdocs/pub
+        printf '%s\n' '<?php echo "run=", $_SERVER["MAGE_RUN_CODE"] ?? "", "|", $_SERVER["MAGE_RUN_TYPE"] ?? "";' > httpdocs/pub/health_check.php
+        probe() {
+            docker compose exec -T web curl -sk -H "Host: $1" https://127.0.0.1/health_check.php 2>/dev/null || true
+        }
+        got="$(probe smoketest.local)"
+        want="run=|"
+        covered=""
+        IFS=',' read -r -a entries <<< "$extra"
+        for entry in "${entries[@]}"; do
+            IFS=':' read -r d c t <<< "$entry"
+            got+=" $(probe "$d")"
+            want+=" run=${c}|${c:+${t:-store}}"
+            grep -q 'does match' <<<"$(docker compose exec -T web openssl x509 -noout -checkhost "$d" \
+                    -in /etc/nginx/certs/magento_site/server.crt 2>/dev/null)" \
+                || covered+="$d "
+        done
+        rm -f httpdocs/pub/health_check.php
+        rmdir httpdocs/pub
+        if [[ "$got" == "$want" && -z "$covered" ]]; then
+            pass "extra domains: each one gets its run code ($got) and the certificate names them"
+        else
+            fail "$fixture_name (extra domains: got '$got', expected '$want'; not in the certificate: '${covered:-none}')"
+            docker compose logs --tail=15 web | sed 's/^/    /'
+        fi
     fi
 
     # 8. the application user must be able to create triggers. MySQL refuses
@@ -448,6 +490,33 @@ if make --no-print-directory configure FILE="$FIXTURES_DIR/mageos.env" > /tmp/sm
     fi
 else
     fail "reconfigure (configure failed)"
+    sed 's/^/    /' /tmp/smoke-configure.log
+fi
+
+# ---- extra domains: a malformed value stops the render --------------------
+# render-compose.sh is the step every change of .env goes through, so it is
+# the one that checks EXTRA_DOMAINS (domain[:code[:store|website]], ...).
+hdr "extra domains: malformed values"
+rm -f "$REPO_ROOT/.env" "$REPO_ROOT/compose.yaml"
+if CONFIG_FILE="$FIXTURES_DIR/minimal.env" bash dockerimages/bin/init.sh > /tmp/smoke-configure.log 2>&1; then
+    refused=""
+    for value in "shop.test:german:group" "Shop.test:german" "a.test:x,a.test:y" "smoketest.local:x"; do
+        sed -i.bak "s/^EXTRA_DOMAINS=.*/EXTRA_DOMAINS=${value}/" .env && rm -f .env.bak
+        if make --no-print-directory rebuild-config > /tmp/smoke-extra.log 2>&1 \
+           || ! grep -q 'EXTRA_DOMAINS in .env' /tmp/smoke-extra.log; then
+            refused+="'${value}' "
+        fi
+    done
+    sed -i.bak "s/^EXTRA_DOMAINS=.*/EXTRA_DOMAINS=shop.test:german,alias.test/" .env && rm -f .env.bak
+    if [[ -z "$refused" ]] && make --no-print-directory rebuild-config > /tmp/smoke-extra.log 2>&1 \
+       && grep -q '"alias.test:' compose.yaml; then
+        pass "extra domains: four malformed values are refused with a reason, a valid one renders"
+    else
+        fail "extra domains (not refused: ${refused:-none}; or the valid value did not render)"
+        tail -n 4 /tmp/smoke-extra.log | sed 's/^/    /'
+    fi
+else
+    fail "extra domains (configure failed)"
     sed 's/^/    /' /tmp/smoke-configure.log
 fi
 

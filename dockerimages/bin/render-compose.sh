@@ -53,6 +53,40 @@ export CACHE_ENGINE REDIS_VERSION VALKEY_VERSION VARNISH_VERSION N98_VERSION COM
 export USE_RABBITMQ RABBITMQ_VERSION PUBLISH_PORTS
 
 # ---------------------------------------------------------------------
+# Extra domains (multi-store, multi-website)
+# ---------------------------------------------------------------------
+# EXTRA_DOMAINS=de.shop.local:german,fr.shop.local:fr_site:website
+# Comma separated, each entry is domain[:code[:store|website]]. nginx serves
+# every domain and hands Magento the run code of the one that was asked for
+# (the web container's entrypoint writes the map); a domain without a code
+# opens the default store. The value is checked here, because this is the
+# step every change of .env goes through.
+EXTRA_DOMAINS="${EXTRA_DOMAINS:-}"
+EXTRA_HOSTS=()
+if [[ -n "$EXTRA_DOMAINS" ]]; then
+    bad_extra() { echo "✗ EXTRA_DOMAINS in .env: $1" >&2; echo "  expected: domain[:code[:store|website]], comma separated, for example de.shop.local:german,fr.shop.local:fr_site:website" >&2; exit 1; }
+    IFS=',' read -r -a extra_entries <<< "$EXTRA_DOMAINS"
+    for extra_entry in "${extra_entries[@]}"; do
+        IFS=':' read -r extra_domain extra_code extra_type extra_rest <<< "$extra_entry"
+        [[ "$extra_domain" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$ ]] \
+            || bad_extra "'${extra_entry}' does not start with a domain name (lower case letters, digits, '-' and '.')"
+        [[ -z "$extra_code" || "$extra_code" =~ ^[A-Za-z][A-Za-z0-9_]*$ ]] \
+            || bad_extra "'${extra_code}' in '${extra_entry}' is not a store or website code (letters, digits and '_', starting with a letter)"
+        [[ -z "$extra_type" || "$extra_type" == "store" || "$extra_type" == "website" ]] \
+            || bad_extra "'${extra_type}' in '${extra_entry}' is neither 'store' nor 'website'"
+        [[ -z "$extra_type" || -n "$extra_code" ]] \
+            || bad_extra "'${extra_entry}' names a type without a code"
+        [[ -z "$extra_rest" ]] || bad_extra "'${extra_entry}' has more than three parts"
+        [[ "$extra_domain" != "$SITE_HOST" ]] \
+            || bad_extra "'${extra_domain}' is SITE_HOST itself, which opens the default store"
+        [[ " ${EXTRA_HOSTS[*]:-} " != *" ${extra_domain} "* ]] \
+            || bad_extra "'${extra_domain}' is listed twice"
+        EXTRA_HOSTS+=("$extra_domain")
+    done
+fi
+export EXTRA_DOMAINS
+
+# ---------------------------------------------------------------------
 # php-fpm base image: local build or published image
 # ---------------------------------------------------------------------
 # The php-fpm Dockerfile has two stages. "base" is everything that does not
@@ -162,27 +196,33 @@ render_ports() {
     done
 }
 
-# extra_hosts: php-fpm needs to reach SITE_HOST. On Linux point at varnish/web
-# static IP so cron, CLI etc. resolve it; on Mac use host-gateway.
+# extra_hosts: php-fpm needs to reach SITE_HOST and the extra domains. On
+# Linux point at varnish/web static IP so cron, CLI etc. resolve them; on
+# Mac use host-gateway.
 # host.docker.internal is Xdebug's client_host. Docker Desktop provides the
 # name by itself, a Linux engine does not: without the entry every PHP run
 # waits for a lookup that fails (XDEBUG_CONFIG below makes Xdebug look for
 # the IDE on each request), which costs seconds behind a slow resolver.
 render_php_extra_hosts() {
+    local domain
     if [[ "$HOST_OS" == "linux" ]]; then
         local target_ip
         if [[ "$USE_VARNISH" == "yes" ]]; then target_ip="$VARNISH_IP"; else target_ip="$WEB_IP"; fi
         cat <<EOF
     extra_hosts:
       - "host.docker.internal:host-gateway"
-      - "${SITE_HOST}:${target_ip}"
 EOF
+        for domain in "$SITE_HOST" ${EXTRA_HOSTS[@]+"${EXTRA_HOSTS[@]}"}; do
+            echo "      - \"${domain}:${target_ip}\""
+        done
     else
         cat <<EOF
     extra_hosts:
       - "host.docker.internal:host-gateway"
-      - "${SITE_HOST}:host-gateway"
 EOF
+        for domain in "$SITE_HOST" ${EXTRA_HOSTS[@]+"${EXTRA_HOSTS[@]}"}; do
+            echo "      - \"${domain}:host-gateway\""
+        done
     fi
 }
 
@@ -200,6 +240,7 @@ cat <<EOF
 # Re-run \`make rebuild\` after changing .env to regenerate this file.
 #
 # Project   : ${PROJECT_NAME}
+# Domains   : ${SITE_HOST}${EXTRA_HOSTS[*]:+ ${EXTRA_HOSTS[*]}}
 # Platform  : ${FLAVOUR} ${MAGENTO_VERSION}
 # PHP       : ${PHP_VERSION}        Container user ids: ${HOST_UID}:${HOST_GID}
 # php-fpm   : base ${PHP_BASE_IMAGE}        Composer: ${COMPOSER_VERSION}
@@ -294,6 +335,7 @@ cat <<EOF
       - php-fpm
     environment:
       SITE_HOST: "${SITE_HOST}"
+      EXTRA_DOMAINS: "${EXTRA_DOMAINS}"
       USE_VARNISH: "${USE_VARNISH}"
 EOF
 render_ports "80:80" "443:443"

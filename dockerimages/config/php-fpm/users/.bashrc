@@ -34,7 +34,7 @@ alias magerun='n98-magerun2.phar'
 alias dockenable='docker-php-ext-enable'
 
 # Cache & static rebuild shortcuts
-alias flushfront='bin/magento cache:flush; rm -rf var/view_preprocessed/* pub/static/frontend/* /pub/static/deployed_version.txt pub/static/_cache/*'
+alias flushfront='bin/magento cache:flush; rm -rf var/view_preprocessed/* pub/static/frontend/* pub/static/deployed_version.txt pub/static/_cache/*'
 alias upcompile='bin/magento set:up; bin/magento setup:di:compile'
 
 # Redis cache cleanup

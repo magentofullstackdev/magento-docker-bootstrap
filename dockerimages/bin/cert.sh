@@ -5,7 +5,8 @@
 #
 #   cert.sh install   `make cert`: make mkcert's local CA trusted on this
 #                     machine (asks for your password the first time),
-#                     then create the certificate for SITE_HOST
+#                     then create the certificate for SITE_HOST and the
+#                     domains of EXTRA_DOMAINS
 #   cert.sh auto      `make up` / `make start`: create or renew the
 #                     certificate, but only where mkcert is already set
 #                     up. Never asks for anything, never fails the start.
@@ -43,6 +44,12 @@ fi
 [[ -n "${SITE_HOST:-}" ]] || die "SITE_HOST is not set - run 'make configure' first"
 
 NAMES=("$SITE_HOST" "*.${SITE_HOST}" localhost 127.0.0.1)
+# The extra domains (EXTRA_DOMAINS=domain[:code[:type]],...) come last, so
+# that a project without them keeps the certificate it has.
+IFS=',' read -r -a extra_entries <<< "${EXTRA_DOMAINS:-}"
+for extra_entry in ${extra_entries[@]+"${extra_entries[@]}"}; do
+    [[ -n "${extra_entry%%:*}" ]] && NAMES+=("${extra_entry%%:*}")
+done
 
 # Put in the folder by hand (company CA, another tool): never touched.
 foreign() { [[ -s "$CRT" && ! -f "$MARK" ]]; }
@@ -78,7 +85,7 @@ cmd_auto() {
     [[ -f "$(mkcert -CAROOT 2>/dev/null)/rootCA.pem" ]] || return 0
     if foreign || current; then return 0; fi
     if issue; then
-        ok "HTTPS certificate for ${SITE_HOST} created with mkcert"
+        ok "HTTPS certificate for ${SITE_HOST}${EXTRA_DOMAINS:+ and the extra domains} created with mkcert"
     else
         printf '!  mkcert could not create a certificate - HTTPS stays self-signed\n' >&2
     fi
@@ -106,7 +113,7 @@ HINT
     say "making mkcert's local CA trusted on this machine (asks for your password the first time)"
     mkcert -install
     issue || die "mkcert could not create the certificate"
-    ok "https://${SITE_HOST}/ now has a certificate your browsers trust (restart a browser that was already open)"
+    ok "https://${SITE_HOST}/${EXTRA_DOMAINS:+ and the extra domains} now has a certificate your browsers trust (restart a browser that was already open)"
 }
 
 case "${1:-}" in
