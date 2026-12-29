@@ -38,6 +38,7 @@ jobs:
                      tests/e2e.sh \
                      dockerimages/config/php-fpm/bin/install.sh \
                      dockerimages/config/php-fpm/bin/user-sudoers \
+                     dockerimages/config/php-fpm/bin/docker-entrypoint.sh \
                      dockerimages/config/nginx/entrypoint.sh \
                      tests/smoke.sh \
                      || (echo "shellcheck reported issues — see above"; exit 1)

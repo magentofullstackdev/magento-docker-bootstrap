@@ -92,6 +92,7 @@ define BANNER
 @echo "      Database:     $(DB_ADDRESS)"
 @if [ "$(USE_VARNISH)" = "yes" ]; then echo "      Varnish:      $(URL_VARNISH)"; fi
 @if [ "$(USE_RABBITMQ)" = "yes" ]; then echo "      RabbitMQ:     $(URL_RABBITMQ)  (magento / magento)"; fi
+@echo "      Xdebug:       $(if $(filter on yes true 1,$(XDEBUG)),on  (make xdebug-off),off  (make xdebug-on))"
 @echo ""
 @echo "===================== OK ====================="
 @echo ""
@@ -322,24 +323,45 @@ redis-flush: check  ## Flush all Redis databases
 	@$(DC) exec redis redis-cli FLUSHALL
 
 ##@ Debugging
-# State (on/off) does not persist across container recreation:
-# `make rebuild` / `make kill && make up` boot Xdebug back to enabled,
-# because the image bakes `docker-php-ext-enable xdebug` at build time.
+# Xdebug is off unless XDEBUG=on in .env: loaded, it slows every request
+# down even when nobody debugs. The php-fpm entrypoint applies the key at
+# each start, so the state survives `make up` and `make rebuild`. The
+# targets set the key and recreate php-fpm (no build, the database and the
+# other containers are not touched).
+XDEBUG_STATE = $(DC) exec -T php-fpm php -r 'echo extension_loaded("xdebug") ? "on" : "off";'
+# $(1) = on | off. XDEBUG is passed on the command line because the value
+# make exported from the old .env would otherwise win over the new one.
+# Where container IPs are not fixed (macOS, Windows), nginx is restarted
+# too: it resolves php-fpm once, at start.
+define xdebug_set
+if ! grep -q 'XDEBUG:' compose.yaml; then \
+    echo "✗ compose.yaml predates this switch: run 'make rebuild-config && make up' first" >&2; exit 1; \
+fi; \
+if grep -q '^XDEBUG=' .env; then \
+    sed -i.bak 's/^XDEBUG=.*/XDEBUG=$(1)/' .env && rm -f .env.bak; \
+else \
+    printf '\n# Xdebug in php-fpm: on | off (make xdebug-on / make xdebug-off)\nXDEBUG=$(1)\n' >> .env; \
+fi; \
+XDEBUG=$(1) $(DC) up -d --no-deps --no-build $(WAIT) php-fpm >/dev/null 2>&1 \
+    || { echo "✗ php-fpm did not come back: see 'make logs'" >&2; exit 1; }; \
+if [[ "$(HOST_OS)" != "linux" ]]; then $(DC) restart web >/dev/null 2>&1; fi; \
+state="$$($(XDEBUG_STATE))"; \
+if [[ "$$state" == "$(1)" ]]; then \
+    echo "✓ Xdebug $(1)"; \
+else \
+    echo "✗ Xdebug is still $$state: the php-fpm image predates this switch, run 'make up'" >&2; exit 1; \
+fi
+endef
+
 .PHONY: xdebug-on xdebug-off xdebug-status
-xdebug-on: check  ## Enable Xdebug (loads zend_extension + restarts php-fpm)
-	@$(DC) exec -T php-fpm docker-php-ext-enable xdebug >/dev/null
-	@$(DC) restart php-fpm >/dev/null
-	@echo "✓ Xdebug enabled"
+xdebug-on: check  ## Enable Xdebug (XDEBUG=on in .env, php-fpm recreated)
+	@$(call xdebug_set,on)
 
-xdebug-off: check  ## Disable Xdebug (unloads zend_extension + restarts php-fpm)
-	@$(DC) exec -T php-fpm docker-php-ext-disable xdebug >/dev/null
-	@$(DC) restart php-fpm >/dev/null
-	@echo "✓ Xdebug disabled"
+xdebug-off: check  ## Disable Xdebug, the default (XDEBUG=off in .env, php-fpm recreated)
+	@$(call xdebug_set,off)
 
-xdebug-status: check  ## Show current Xdebug state (on/off)
-	@$(DC) exec -T php-fpm php -m | grep -qi '^xdebug$$' \
-	    && echo "Xdebug: ON" \
-	    || echo "Xdebug: OFF"
+xdebug-status: check  ## Show current Xdebug state (ON / OFF)
+	@echo "Xdebug: $$($(XDEBUG_STATE) | tr 'a-z' 'A-Z')"
 
 ##@ Tests
 .PHONY: test test-full test-e2e

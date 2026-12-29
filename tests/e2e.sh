@@ -147,6 +147,8 @@ fi
 # Xdebug looks for the IDE under this name on every PHP run.
 hdi="$(dc exec -T php-fpm getent hosts host.docker.internal 2>>"$LOG" | awk '{print $1; exit}')"
 if [[ -n "$hdi" ]]; then pass "php-fpm resolves host.docker.internal ($hdi)"; else fail "php-fpm cannot resolve host.docker.internal"; fi
+xd="$(dc exec -T php-fpm php -r 'echo extension_loaded("xdebug") ? "on" : "off";' 2>>"$LOG")"
+if [[ "$xd" == off ]]; then pass "Xdebug is off after make up"; else fail "Xdebug is '$xd' after make up (expected off)"; fi
 
 # -------------------------------------------------------- create-project
 step "make create-project"

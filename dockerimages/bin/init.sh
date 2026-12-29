@@ -884,6 +884,11 @@ HOST_OS=${HOST_OS}
 # \`make up\` prints the addresses. Change, then \`make rebuild-config && make up\`.
 PUBLISH_PORTS=${PUBLISH_PORTS}
 
+# Xdebug in php-fpm: on | off. Off by default, because a loaded Xdebug
+# slows every request down even when nobody debugs. Switch with
+# \`make xdebug-on\` / \`make xdebug-off\` (they edit this key).
+XDEBUG=${XDEBUG:-off}
+
 # Host user identity captured at configure time. www-data (php-fpm), nginx
 # (web) and node (nodejs) are remapped to these ids when the images build,
 # so httpdocs/ has the same owner inside and outside the containers. To

@@ -37,7 +37,7 @@ The compatibility matrix in `dockerimages/bin/init.sh` enforces the right combin
 
 ## What you get
 
-- **PHP-FPM** with Composer 2 (the latest 2.x at build time, so security releases are picked up), n98-magerun2, Xdebug 3 (zero-config), outgoing mail handed to Mailpit (works with both PHP `mail()` on Magento <= 2.4.7 and Symfony Mailer on 2.4.8+ / MageOS), ImageMagick, full Magento aliases (`magento`, `n98`, `flushfront`, `dbimport`, …) and a seeded `.bash_history` so the shell remembers what you usually do.
+- **PHP-FPM** with Composer 2 (the latest 2.x at build time, so security releases are picked up), n98-magerun2, Xdebug 3 (off until `make xdebug-on`, then zero-config), outgoing mail handed to Mailpit (works with both PHP `mail()` on Magento <= 2.4.7 and Symfony Mailer on 2.4.8+ / MageOS), ImageMagick, full Magento aliases (`magento`, `n98`, `flushfront`, `dbimport`, …) and a seeded `.bash_history` so the shell remembers what you usually do.
 - **Nginx** with HTTPS for your local domain (browser-trusted with `make cert`, self-signed otherwise), automatic switching between “direct” and “Varnish-fronted” vhosts.
 - **MariaDB or MySQL** — your choice, with version compatibility matched to the Magento release you picked.
 - **OpenSearch** — image automatically matched to the Magento version.
@@ -188,11 +188,11 @@ Run `make help` to see the same list grouped and coloured.
 
 | Command | What it does |
 |---|---|
-| `make xdebug-on` | Enable Xdebug at runtime — re-registers the `zend_extension` and restarts `php-fpm`. |
-| `make xdebug-off` | Disable Xdebug at runtime — unloads the `zend_extension` (no engine overhead) and restarts `php-fpm`. |
+| `make xdebug-on` | Load Xdebug: sets `XDEBUG=on` in `.env` and recreates `php-fpm` (a few seconds, nothing else is touched). |
+| `make xdebug-off` | Unload it again (`XDEBUG=off`, the default): no engine overhead at all. |
 | `make xdebug-status` | Print `Xdebug: ON` / `Xdebug: OFF` based on the running container. |
 
-State does **not** persist across container recreation: `make rebuild` and `make kill && make up` boot the stack with Xdebug enabled (the image bakes it in at build time). If you want Xdebug off by default, remove the `docker-php-ext-enable xdebug` line in `dockerimages/config/php-fpm/Dockerfile` and rebuild.
+The state is the `XDEBUG` key in `.env`, applied each time `php-fpm` starts, so it survives `make up`, `make rebuild` and a reboot.
 
 ## Database snapshots
 
@@ -313,24 +313,24 @@ So `make sethostip` is the right command on every OS — the implementation just
 
 ## Xdebug
 
-Enabled in trigger mode on port **9001** (mapped to host). To start a session:
+Off by default, because a loaded Xdebug slows every request down whether you debug or not. `make xdebug-on` loads it, on port **9001** (mapped to host). From then on every request and every command-line run looks for your IDE, so there is nothing to trigger: listen in the IDE and it connects.
 
 - **PhpStorm**: enable “Listen for PHP Debug Connections”, set the language level to your chosen PHP version, mark `httpdocs/` as the deployment root, and add a path mapping `httpdocs/` -> `/var/www/html`. The IDE server name configured in the container is `${SITE_NAME}Docker` (your project name, capitalised — e.g. `HyperionDocker`).
-- **Browser**: use a Xdebug helper extension and toggle it on.
+- **When you are done**: `make xdebug-off`.
 
 `xdebug.discover_client_host=true` means you do not need to set a client IP: Xdebug talks back to whoever opened the connection. Command-line runs (`bin/magento`, cron) have no such connection and look for the IDE on `host.docker.internal`, which the container resolves to your computer on every platform.
 
-### Toggling Xdebug at runtime
+### Why it is off by default
 
-Xdebug is loaded by default, which adds noticeable overhead on every request even when no debug session is active. To turn it off without rebuilding the image:
+Loaded, Xdebug costs time on every request even with no debug session. On a Mage-OS 4.2.0 test store in developer mode a page took 125 ms with Xdebug loaded and 73 ms without it. So it stays out until you ask for it:
 
 ```bash
-make xdebug-off       # unloads the extension, php-fpm restart (~1s)
-make xdebug-on        # reloads it
+make xdebug-on        # XDEBUG=on in .env, php-fpm recreated
+make xdebug-off       # back to the default
 make xdebug-status    # ON / OFF
 ```
 
-Toggling unloads the `zend_extension` itself (not just `xdebug.mode=off`), so there is zero engine instrumentation overhead when off. The state resets to ON after `make rebuild` or any container recreation.
+Off means the `zend_extension` is not loaded at all (not just `xdebug.mode=off`), so there is no engine overhead. The `make up` banner shows the current state.
 
 ## Service URLs
 

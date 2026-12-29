@@ -323,6 +323,7 @@ cat <<EOF
       - ./db_dumps:/var/www/db_dumps
       - magento-composer-cache:/var/www/.composer
     environment:
+      XDEBUG: "\${XDEBUG:-off}"
       XDEBUG_CONFIG: "client_host=${XDEBUG_CLIENT_HOST}"
       PHP_IDE_CONFIG: "serverName=${SITE_NAME}Docker"
       COMPOSER_MEMORY_LIMIT: 2G

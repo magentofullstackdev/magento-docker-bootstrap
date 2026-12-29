@@ -4,6 +4,22 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Xdebug is off by default.** Loaded, it slows every request down whether a debug session runs or not: on a Mage-OS 4.2.0 test store in developer mode a page took 125 ms with Xdebug loaded and 73 ms without. The state is now a key in `.env` (`XDEBUG=off|on`) that the php-fpm entrypoint applies at each start, so it survives `make up` and `make rebuild` (it used to fall back to "on" whenever the container was recreated). `make xdebug-on` / `make xdebug-off` set the key and recreate php-fpm only; the `make up` banner shows the state. A `.env` without the key means `off`, so existing projects get faster too.
+- **OPcache is off for the command line** (`opcache.enable_cli = 0`). A `bin/magento` run cannot reuse another run's cache and only paid for filling one: without Xdebug, `bin/magento cache:status` took 318 ms with it and 183 ms without.
+
+### Fixed
+
+- **`make xdebug-off` never worked.** It called `docker-php-ext-disable`, which the PHP image does not have, and stopped with error 127; Xdebug stayed loaded. Present since 1.0.0.
+- The README described Xdebug as running in trigger mode. With the container's `XDEBUG_CONFIG` variable it looks for the IDE on every request and command while it is loaded, which is now what the documentation says.
+
+### Upgrading
+
+- `make rebuild-config && make up` (php-fpm is rebuilt in seconds; the database is kept). Xdebug is then off: `make xdebug-on` when you want to debug, `make xdebug-off` afterwards.
+
 ## [1.5.2] - 2026-12-28
 
 What a new store still needed by hand after `make install`, reported from daily use of 1.5.1.

@@ -116,12 +116,13 @@ Never edit `compose.yaml` directly — it gets overwritten.
 
 ### "Xdebug doesn't connect"
 
-This stack ships Xdebug 3 in trigger mode on port 9001. The container resolves the IDE host automatically (`xdebug.discover_client_host=true`). Common fixes:
+Xdebug 3 is installed but off by default (`XDEBUG=off` in `.env`): loaded, it slows every request down. First check `make xdebug-status`; `make xdebug-on` loads it (sets the key, recreates php-fpm). While it is on, every request and every command-line run looks for the IDE on port 9001 (`XDEBUG_CONFIG` in the container starts a session each time), so no trigger is needed. Common fixes:
 
 - IDE must listen on **9001** (not the default 9003).
 - Path mapping: `httpdocs/` on host → `/var/www/html` in container.
 - Server name in PhpStorm: `${SITE_NAME}Docker` (capitalised project name + "Docker"). Check `.env` for `SITE_NAME`.
-- For browser-driven debugging, install a Xdebug helper extension and toggle it.
+- `make xdebug-on` fails with "compose.yaml predates this switch" or "the php-fpm image predates this switch": a checkout updated from 1.5.x. `make rebuild-config && make up`, then again.
+- Done debugging: `make xdebug-off`. Never suggest leaving it on "just in case": it costs about 40% of every page on a test store.
 
 ### "composer create-project fails: affected by security advisories"
 
@@ -166,6 +167,7 @@ Edit `.env`:
 - `PHP_VERSION=8.5` (must be allowed for that Magento release; 2.4.9 certifies 8.5 only, 8.4 is upgrade-only)
 - `OPENSEARCH_VERSION=3.10.1` (must be allowed for that Magento release; Adobe recommends the latest 3.x minor)
 - `HOST_UID` / `HOST_GID` (host user ids the container users are remapped to; change needs `docker compose build php-fpm web nodejs`)
+- `XDEBUG=off|on` (whether php-fpm loads Xdebug; `make xdebug-on` / `make xdebug-off` edit it and recreate php-fpm. A `.env` without the key means `off`)
 - `ADMIN_USER` / `ADMIN_PASSWORD` / `ADMIN_EMAIL` / `ADMIN_FIRSTNAME` / `ADMIN_LASTNAME` (the admin `make install` creates; read from the php-fpm container, so `make up` after an edit and before the install. They do nothing to a store that is already installed: there use `bin/magento admin:user:create`)
 - `PUBLISH_PORTS=no|yes` (host ports; `no` is Linux only and lets several projects run at once)
 - `USE_RABBITMQ=yes` + `RABBITMQ_VERSION=4.3` (optional message queue service; `make install` wires it, an installed project needs `bin/magento setup:config:set --amqp-host=rabbitmq --amqp-port=5672 --amqp-user=magento --amqp-password=magento --amqp-virtualhost=/`)
@@ -219,13 +221,13 @@ For each of these, ask explicitly: "This will [destroy X]. Are you sure?"
 The repo has its own smoke test harness for the bootstrap itself (not for the user's Magento code):
 
 - `make test` — fast: runs `tests/smoke.sh`, which renders `compose.yaml` from each fixture in `tests/fixtures/` (`minimal.env`, `full-stack.env`, `mageos.env`, `mageos-3.env`, `mageos-4.env`, `magento-249.env`, `valkey.env`) and validates the YAML. Requires `pyyaml`. Takes seconds.
-  It also checks that `PREBUILT_IMAGES=yes` points the php-fpm build at `<repository>:<php>`, that a pinned Composer / n98 version falls back to the local `base` stage, that `make configure` over an existing `.env` re-derives the cache / Varnish tags from the matrix, that every core service has a healthcheck, that `PUBLISH_PORTS=no` leaves no host port, and that php-fpm gets `host.docker.internal`, the admin keys and `USE_VARNISH`.
-- `make test-full`: `make test` plus actually `docker compose up --wait`-ing each fixture (healthchecks must pass), curl-ing the stack and creating a trigger as the database user (the MySQL binary-log regression) and resolving `host.docker.internal` in php-fpm. Takes minutes; needs Docker. CI runs this on `main` pushes only.
+  It also checks that `PREBUILT_IMAGES=yes` points the php-fpm build at `<repository>:<php>`, that a pinned Composer / n98 version falls back to the local `base` stage, that `make configure` over an existing `.env` re-derives the cache / Varnish tags from the matrix, that every core service has a healthcheck, that `PUBLISH_PORTS=no` leaves no host port, and that php-fpm gets `host.docker.internal`, the admin keys, `USE_VARNISH` and `XDEBUG` (off in a new `.env`).
+- `make test-full`: `make test` plus actually `docker compose up --wait`-ing each fixture (healthchecks must pass), curl-ing the stack and creating a trigger as the database user (the MySQL binary-log regression), resolving `host.docker.internal` in php-fpm, and switching Xdebug on and off with the two targets. Takes minutes; needs Docker. CI runs this on `main` pushes only.
 - `make test-e2e [PRESET=mageos-latest] [REPO=...] [KEEP=1]`: `tests/e2e.sh`: copies the checkout to a temp folder, then configure, up, create-project, install and about 30 checks on a real store (HTTP, admin login with an admin of its own, search, cache, sessions, mail, Varnish as `make install` left it, wrappers, snapshots). 10-20 minutes, needs network. Not in CI. Magento presets need Marketplace keys or `REPO=https://mirror.mage-os.org/`.
 
 CI (`.github/workflows/smoke.yml`) runs three jobs on every push/PR:
 1. **fast** — `make test`
-2. **shell-lint**: `shellcheck` on every script (`init.sh`, `render-compose.sh`, `snapshot.sh`, `cert.sh`, `install.sh`, `create-project.sh`, `user-sudoers`, `entrypoint.sh`, the `bin/` wrappers, `smoke.sh`, `e2e.sh`). A new script must be added to that list.
+2. **shell-lint**: `shellcheck` on every script (`init.sh`, `render-compose.sh`, `snapshot.sh`, `cert.sh`, `install.sh`, `create-project.sh`, `user-sudoers`, the two entrypoints (`docker-entrypoint.sh` of php-fpm, `entrypoint.sh` of nginx), the `bin/` wrappers, `smoke.sh`, `e2e.sh`). A new script must be added to that list.
 3. **full** — `make test-full` (main only)
 
 A fourth workflow, `.github/workflows/publish-images.yml`, builds the php-fpm `base` stage for PHP 8.1-8.5 (amd64 + arm64) with Docker's `docker/github-builder` reusable workflow and pushes it to Docker Hub: weekly, on a Dockerfile change, or manually. It is skipped until the `DOCKERHUB_USERNAME` repository variable exists. Actions are pinned by commit SHA; keep the `# vX.Y.Z` comment in step when bumping.

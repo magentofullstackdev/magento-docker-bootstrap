@@ -156,6 +156,9 @@ assert 'host.docker.internal' in php['environment']['XDEBUG_CONFIG'], 'XDEBUG_CO
 for key in ('ADMIN_USER', 'ADMIN_PASSWORD', 'ADMIN_EMAIL', 'ADMIN_FIRSTNAME', 'ADMIN_LASTNAME'):
     assert key in str(php['environment'].get(key, '')), f'php-fpm does not get {key} from .env'
 assert php['environment'].get('USE_VARNISH') == env['USE_VARNISH'], 'php-fpm USE_VARNISH does not follow .env'
+# Xdebug is opt-in: the entrypoint of php-fpm reads this key at each start
+assert php['environment'].get('XDEBUG') == '\${XDEBUG:-off}', 'php-fpm does not get XDEBUG from .env'
+assert env.get('XDEBUG') == 'off', 'a new .env must say XDEBUG=off'
 print('services:', sorted(d['services'].keys()), 'ids:', env['HOST_UID'] + ':' + env['HOST_GID'])
 " > /tmp/smoke-yaml.log 2>&1; then
             pass "compose.yaml structurally valid ($(grep services: /tmp/smoke-yaml.log | head -1))"
@@ -248,7 +251,22 @@ print('services:', sorted(d['services'].keys()), 'ids:', env['HOST_UID'] + ':' +
         fail "$fixture_name (php-fpm cannot resolve host.docker.internal)"
     fi
 
-    # 10. tear down
+    # 10. Xdebug is off after a plain start (loaded, it slows every request
+    # down), and the two targets switch it and say so in .env.
+    xdebug_state() { docker compose exec -T php-fpm php -r 'echo extension_loaded("xdebug") ? "on" : "off";' 2>/dev/null; }
+    x_start="$(xdebug_state)"
+    make --no-print-directory xdebug-on > /tmp/smoke-xdebug.log 2>&1 || true
+    x_on="$(xdebug_state) $(grep -c '^XDEBUG=on$' .env)"
+    make --no-print-directory xdebug-off >> /tmp/smoke-xdebug.log 2>&1 || true
+    x_off="$(xdebug_state) $(grep -c '^XDEBUG=off$' .env)"
+    if [[ "$x_start / $x_on / $x_off" == "off / on 1 / off 1" ]]; then
+        pass "Xdebug starts off; make xdebug-on and xdebug-off switch it"
+    else
+        fail "$fixture_name (Xdebug: expected 'off / on 1 / off 1', got '$x_start / $x_on / $x_off')"
+        tail -5 /tmp/smoke-xdebug.log | sed 's/^/    /'
+    fi
+
+    # 11. tear down
     info "tearing stack down"
     docker compose down -v --remove-orphans > /dev/null 2>&1 || true
     pass "$fixture_name (full mode completed)"
